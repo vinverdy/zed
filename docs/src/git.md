@@ -59,6 +59,68 @@ The colored bars in the gutter that show added, modified, and deleted lines can 
 
 Zed wraps commit messages at 72 characters (a Git convention). To change this, search for "Git Commit" in Settings and adjust **Preferred Line Length**.
 
+## Git Graph {#git-graph}
+
+Open the graph with {#action git_graph::Open} from the command palette.
+
+Use **All branches** above the graph to search for a local or remote branch. Select
+**Current branch (HEAD)** to follow the checked out branch. Filtering changes the
+history you see; it does not check out a branch. Choose **All branches** again to
+restore the full graph. Choose **Select multiple branches…** to combine branches.
+The selection dialog accepts a substring or a glob such as `origin/feature/*`;
+**Select Matching** adds the matching branches to the selection.
+
+When files have changed, **Uncommitted Changes** appears as a pinned row above
+the commit history. Click the row or the **Uncommitted changes** toolbar button
+to open the graph repository's [Project Diff](#project-diff).
+The count includes staged, unstaged, and untracked files, counting each file once.
+You can edit changes and stage them there. Diff views use your configured
+[split or unified style](#diff-view-styles).
+
+### Rebasing from the Graph {#graph-rebase}
+
+In a local project, right-click the target commit and choose **Rebase Current
+Branch Here…**. Review the branch and target in the confirmation dialog. Commit
+or stash your changes first. The operation stops if the branch or HEAD changed
+since you opened the confirmation.
+
+Successful operations finish without opening an output tab. Errors appear in a
+notification. If the rebase stops on conflicts:
+
+1. Open **Uncommitted changes**, resolve the conflicts, and stage the resolved files.
+2. Return to the graph and choose **Rebase > Continue Rebase…**.
+3. To omit the conflicting commit, choose **Skip Commit…**. To restore the original
+   branch state, choose **Abort Rebase…**.
+
+The recovery menu also works for a rebase started in the terminal. These actions
+require an existing rebase; Git reports an error if none is in progress.
+
+Choose **Interactive Rebase Here…** to review the commits after the selected
+commit. Move rows up or down and choose Pick, Squash, Fixup, Edit, or Drop for each
+commit. Squash and Fixup combine with a preceding retained commit. Edit pauses
+the rebase so you can amend the commit in the Git Panel before continuing.
+
+### Graph Actions and Comparisons {#graph-actions}
+
+Right-click a commit to check it out, create a branch or tag, merge, cherry-pick,
+revert, or reset the current branch. Branch, tag, and stash references offer their
+corresponding actions in the same menu. The **Repository** menu provides remote,
+fetch, stash, and clean controls. Mutating actions show a confirmation; errors
+appear in notifications. These operations currently support local projects.
+
+Select a commit, then Command-click another commit on macOS (Control-click on
+Linux or Windows) to compare them. The first selected commit is the base.
+**Compare with Working Tree** compares a commit with current tracked and
+untracked files. Comparisons use the configured split or unified diff style.
+
+The **Reviewed** menu in a commit or commit-comparison tab lets you mark individual
+files reviewed. Marks persist for 90 days after the last update. Working-tree
+comparisons do not store review marks.
+
+Use {#action git_graph::ScrollToHead} to return to HEAD and
+{#action git_graph::Refresh} to reload the graph. {#action git_graph::NextStash}
+and {#action git_graph::PreviousStash} navigate stash entries.
+
 ## Project Diff
 
 You can see all of the changes captured by Git in Zed by opening the Project Diff ({#kb git::Diff}), accessible via the {#action git::Diff} action in the Command Palette or the Git Panel.
