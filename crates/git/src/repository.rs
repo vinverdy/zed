@@ -229,6 +229,415 @@ fn parse_cat_file_commit(sha: Oid, content: &str) -> Option<CommitData> {
     })
 }
 
+#[derive(Clone, Debug)]
+pub struct GraphOperationRequest {
+    pub operation: GraphOperation,
+    pub expected_head: Option<Oid>,
+    pub expected_branch: Option<SharedString>,
+}
+
+#[derive(Clone, Debug)]
+pub enum GraphOperation {
+    CheckoutBranch {
+        name: String,
+    },
+    Checkout {
+        commit: Oid,
+    },
+    CreateBranch {
+        name: String,
+        commit: Oid,
+        checkout: bool,
+    },
+    RenameBranch {
+        old_name: String,
+        new_name: String,
+    },
+    DeleteBranch {
+        name: String,
+        force: bool,
+    },
+    Merge {
+        commit: Oid,
+        message: Option<String>,
+        squash: bool,
+        no_fast_forward: bool,
+    },
+    CherryPick {
+        commit: Oid,
+        mainline: Option<u32>,
+        no_commit: bool,
+    },
+    Revert {
+        commit: Oid,
+        mainline: Option<u32>,
+        no_commit: bool,
+    },
+    Reset {
+        commit: Oid,
+        mode: GraphResetMode,
+    },
+    AddTag {
+        name: String,
+        commit: Oid,
+        message: Option<String>,
+    },
+    DeleteTag {
+        name: String,
+    },
+    Fetch {
+        remote: String,
+        prune: bool,
+    },
+    Push {
+        remote: String,
+        refspec: String,
+        force_with_lease: bool,
+    },
+    Pull {
+        remote: String,
+        branch: String,
+        rebase: bool,
+    },
+    AddRemote {
+        name: String,
+        url: String,
+    },
+    SetRemoteUrl {
+        name: String,
+        url: String,
+    },
+    RemoveRemote {
+        name: String,
+    },
+    Stash {
+        message: String,
+        include_untracked: bool,
+    },
+    ApplyStash {
+        expected_oid: Oid,
+        index: usize,
+        pop: bool,
+        restore_index: bool,
+    },
+    DropStash {
+        expected_oid: Oid,
+        index: usize,
+    },
+    BranchFromStash {
+        expected_oid: Oid,
+        name: String,
+        index: usize,
+    },
+    Clean,
+    Continue {
+        operation: GraphSequencer,
+    },
+    Abort {
+        operation: GraphSequencer,
+    },
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum GraphResetMode {
+    Soft,
+    Mixed,
+    Hard,
+}
+#[derive(Clone, Copy, Debug)]
+pub enum GraphSequencer {
+    CherryPick,
+    Revert,
+    Merge,
+}
+impl GraphSequencer {
+    fn name(self) -> &'static str {
+        match self {
+            Self::CherryPick => "cherry-pick",
+            Self::Revert => "revert",
+            Self::Merge => "merge",
+        }
+    }
+}
+
+impl GraphOperation {
+    fn arguments(&self) -> Vec<String> {
+        let arguments: Vec<String> = match self {
+            Self::CheckoutBranch { name } => vec!["switch".into(), "--".into(), name.clone()],
+            Self::Checkout { commit } => vec![
+                "checkout".into(),
+                "--detach".into(),
+                commit.to_string(),
+                "--".into(),
+            ],
+            Self::CreateBranch {
+                name,
+                commit,
+                checkout,
+            } => {
+                if *checkout {
+                    vec![
+                        "checkout".into(),
+                        "-b".into(),
+                        name.clone(),
+                        commit.to_string(),
+                        "--".into(),
+                    ]
+                } else {
+                    vec![
+                        "branch".into(),
+                        "--".into(),
+                        name.clone(),
+                        commit.to_string(),
+                    ]
+                }
+            }
+            Self::RenameBranch { old_name, new_name } => vec![
+                "branch".into(),
+                "-m".into(),
+                "--".into(),
+                old_name.clone(),
+                new_name.clone(),
+            ],
+            Self::DeleteBranch { name, force } => vec![
+                "branch".into(),
+                if *force { "-D" } else { "-d" }.into(),
+                "--".into(),
+                name.clone(),
+            ],
+            Self::Merge {
+                commit,
+                message,
+                squash,
+                no_fast_forward,
+            } => {
+                let mut arguments =
+                    vec!["merge".into(), "--no-edit".into(), "--no-autostash".into()];
+                if *squash {
+                    arguments.push("--squash".into());
+                } else if *no_fast_forward {
+                    arguments.push("--no-ff".into());
+                }
+                if !squash && let Some(message) = message {
+                    arguments.extend(["--message".into(), message.clone()]);
+                }
+                arguments.push(commit.to_string());
+                arguments
+            }
+            Self::CherryPick {
+                commit,
+                mainline,
+                no_commit,
+            }
+            | Self::Revert {
+                commit,
+                mainline,
+                no_commit,
+            } => {
+                let mut arguments = vec![
+                    if matches!(self, Self::CherryPick { .. }) {
+                        "cherry-pick"
+                    } else {
+                        "revert"
+                    }
+                    .into(),
+                    "--no-edit".into(),
+                ];
+                if *no_commit {
+                    arguments.push("--no-commit".into());
+                }
+                if let Some(parent) = mainline {
+                    arguments.extend(["--mainline".into(), parent.to_string()]);
+                }
+                arguments.push(commit.to_string());
+                arguments
+            }
+            Self::Reset { commit, mode } => vec![
+                "reset".into(),
+                match mode {
+                    GraphResetMode::Soft => "--soft",
+                    GraphResetMode::Mixed => "--mixed",
+                    GraphResetMode::Hard => "--hard",
+                }
+                .into(),
+                commit.to_string(),
+            ],
+            Self::AddTag {
+                name,
+                commit,
+                message,
+            } => {
+                let mut arguments = vec!["tag".into()];
+                if let Some(message) = message {
+                    arguments.extend(["-a".into(), "-m".into(), message.clone()]);
+                }
+                arguments.extend(["--".into(), name.clone(), commit.to_string()]);
+                arguments
+            }
+            Self::DeleteTag { name } => vec!["tag".into(), "-d".into(), "--".into(), name.clone()],
+            Self::Fetch { remote, prune } => {
+                let mut arguments = vec!["fetch".into()];
+                if *prune {
+                    arguments.push("--prune".into());
+                }
+                arguments.extend(["--".into(), remote.clone()]);
+                arguments
+            }
+            Self::Push {
+                remote,
+                refspec,
+                force_with_lease,
+            } => {
+                let mut arguments = vec!["push".into()];
+                if *force_with_lease {
+                    arguments.push("--force-with-lease".into());
+                }
+                arguments.extend(["--".into(), remote.clone(), refspec.clone()]);
+                arguments
+            }
+            Self::Pull {
+                remote,
+                branch,
+                rebase,
+            } => vec![
+                "pull".into(),
+                if *rebase { "--rebase" } else { "--no-rebase" }.into(),
+                "--no-edit".into(),
+                "--".into(),
+                remote.clone(),
+                branch.clone(),
+            ],
+            Self::AddRemote { name, url } => vec![
+                "remote".into(),
+                "add".into(),
+                "--".into(),
+                name.clone(),
+                url.clone(),
+            ],
+            Self::SetRemoteUrl { name, url } => vec![
+                "remote".into(),
+                "set-url".into(),
+                "--".into(),
+                name.clone(),
+                url.clone(),
+            ],
+            Self::RemoveRemote { name } => {
+                vec!["remote".into(), "remove".into(), "--".into(), name.clone()]
+            }
+            Self::Stash {
+                message,
+                include_untracked,
+            } => {
+                let mut arguments =
+                    vec!["stash".into(), "push".into(), "-m".into(), message.clone()];
+                if *include_untracked {
+                    arguments.push("--include-untracked".into());
+                }
+                arguments
+            }
+            Self::ApplyStash {
+                index,
+                pop,
+                restore_index,
+                ..
+            } => {
+                let mut arguments = vec!["stash".into(), if *pop { "pop" } else { "apply" }.into()];
+                if *restore_index {
+                    arguments.push("--index".into());
+                }
+                arguments.push(format!("stash@{{{index}}}"));
+                arguments
+            }
+            Self::DropStash { index, .. } => {
+                vec!["stash".into(), "drop".into(), format!("stash@{{{index}}}")]
+            }
+            Self::BranchFromStash { name, index, .. } => vec![
+                "stash".into(),
+                "branch".into(),
+                name.clone(),
+                format!("stash@{{{index}}}"),
+            ],
+            Self::Clean => vec!["clean".into(), "-fd".into()],
+            Self::Continue { operation } => vec![operation.name().into(), "--continue".into()],
+            Self::Abort { operation } => vec![operation.name().into(), "--abort".into()],
+        };
+        arguments
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RebaseStepAction {
+    Pick,
+    Squash,
+    Fixup,
+    Edit,
+    Drop,
+}
+
+impl RebaseStepAction {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Pick => "pick",
+            Self::Squash => "squash",
+            Self::Fixup => "fixup",
+            Self::Edit => "edit",
+            Self::Drop => "drop",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct RebaseStep {
+    pub sha: Oid,
+    pub subject: SharedString,
+    pub action: RebaseStepAction,
+}
+
+fn rebase_todo(steps: &[RebaseStep], commits: &[RebaseStep]) -> Result<String> {
+    let mut remaining: std::collections::HashSet<_> =
+        commits.iter().map(|commit| commit.sha).collect();
+    let mut has_previous = false;
+    let mut todo = String::new();
+    for step in steps {
+        anyhow::ensure!(
+            remaining.remove(&step.sha),
+            "The rebase plan contains an unknown or duplicate commit"
+        );
+        if matches!(
+            step.action,
+            RebaseStepAction::Squash | RebaseStepAction::Fixup
+        ) {
+            anyhow::ensure!(has_previous, "Squash and fixup require a preceding commit");
+        }
+        has_previous |= step.action != RebaseStepAction::Drop;
+        todo.push_str(&format!("{} {}\n", step.action.name(), step.sha));
+    }
+    anyhow::ensure!(
+        remaining.is_empty(),
+        "Every commit must appear in the plan; use Drop to omit one"
+    );
+    anyhow::ensure!(!steps.is_empty(), "The rebase plan is empty");
+    Ok(todo)
+}
+
+#[derive(Clone, Debug)]
+pub enum RebaseAction {
+    Onto {
+        upstream: Oid,
+        expected_head: Oid,
+        expected_branch: SharedString,
+    },
+    Interactive {
+        upstream: Oid,
+        expected_head: Oid,
+        expected_branch: SharedString,
+        steps: Vec<RebaseStep>,
+    },
+    Continue,
+    Skip,
+    Abort,
+}
+
 #[derive(Clone, Debug, Hash, PartialEq, Eq)]
 pub struct Branch {
     pub is_head: bool,
@@ -623,6 +1032,114 @@ async fn load_commit_object<R: smol::io::AsyncBufRead + Unpin>(
     }
 }
 
+async fn read_worktree_diff_content(
+    git: &GitBinary,
+    directory: &Path,
+    path: &str,
+) -> Result<Vec<u8>> {
+    let relative = RelPath::from_unix_str(path)?;
+    let path = directory.join(relative.as_std_path());
+    let metadata = smol::fs::symlink_metadata(&path).await?;
+    if metadata.is_symlink() {
+        Ok(smol::fs::read_link(path)
+            .await?
+            .to_string_lossy()
+            .as_bytes()
+            .to_vec())
+    } else if metadata.is_dir() {
+        let head = git
+            .run(&["-C", &path.to_string_lossy(), "rev-parse", "HEAD"])
+            .await?;
+        Ok(format!("Subproject commit {}\n", head.trim()).into_bytes())
+    } else {
+        Ok(smol::fs::read(path).await?)
+    }
+}
+
+async fn load_raw_commit_diff(
+    git: &GitBinary,
+    raw: &str,
+    working_directory: Option<&Path>,
+) -> Result<CommitDiff> {
+    let changes = parse_git_diff_raw(raw);
+    let mut cat_file_process = git
+        .build_command(&["cat-file", "--batch=%(objectsize)"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .context("starting git cat-file process")?;
+
+    let mut files = Vec::<CommitFile>::new();
+    let stdin = cat_file_process
+        .stdin
+        .take()
+        .context("git cat-file process has no stdin")?;
+    let stdout = cat_file_process
+        .stdout
+        .take()
+        .context("git cat-file process has no stdout")?;
+    let mut stdin = BufWriter::with_capacity(512, stdin);
+    let mut stdout = BufReader::new(stdout);
+    let mut info_line = String::new();
+    let mut newline = [b'\0'];
+    for change in changes {
+        let change = change?;
+        let path = change.path;
+        // git-show outputs `/`-delimited paths even on Windows.
+        let Some(rel_path) = RelPath::from_unix_str(path).log_err() else {
+            continue;
+        };
+
+        let objects = [change.new_object, change.old_object];
+        let mut has_blobs = false;
+        for object in objects.iter().flatten() {
+            if object.kind == CommitDiffObjectKind::Blob {
+                stdin.write_all(object.oid.as_bytes()).await?;
+                stdin.write_all(b"\n").await?;
+                has_blobs = true;
+            }
+        }
+        if has_blobs {
+            stdin.flush().await?;
+        }
+
+        let [new_object, old_object] = objects;
+        let new_object =
+            load_commit_object(new_object, &mut stdout, &mut info_line, &mut newline).await?;
+        let old_object =
+            load_commit_object(old_object, &mut stdout, &mut info_line, &mut newline).await?;
+        let is_binary = new_object.as_ref().is_some_and(|object| object.is_binary)
+            || old_object.as_ref().is_some_and(|object| object.is_binary);
+        let new_content = if let Some(directory) = working_directory {
+            if change.status == StatusCode::Deleted {
+                None
+            } else {
+                Some(read_worktree_diff_content(git, directory, path).await?)
+            }
+        } else {
+            new_object.map(|object| object.content)
+        };
+        let old_content = old_object.map(|object| object.content);
+
+        let is_binary = is_binary
+            || new_content
+                .as_ref()
+                .is_some_and(|content| is_binary_content(content));
+        files.push(CommitFile {
+            path: RepoPath(Arc::from(rel_path)),
+            old_content,
+            new_content,
+            is_binary,
+        })
+    }
+
+    Ok(CommitDiff {
+        files,
+        is_shallow_boundary: false,
+    })
+}
+
 async fn read_shallow_file(shallow_file_path: &Path) -> Result<Option<String>> {
     match smol::fs::read_to_string(shallow_file_path).await {
         Ok(contents) => Ok(Some(contents)),
@@ -732,6 +1249,7 @@ pub enum LogSource {
     #[default]
     All,
     Branch(SharedString),
+    Branches(Vec<SharedString>),
     Sha(Oid),
     Path(RepoPath),
 }
@@ -747,6 +1265,10 @@ impl LogSource {
                 Cow::Borrowed("HEAD"),
             ],
             LogSource::Branch(branch) => vec![Cow::Borrowed(branch.as_str())],
+            LogSource::Branches(branches) => branches
+                .iter()
+                .map(|branch| Cow::Borrowed(branch.as_str()))
+                .collect(),
             LogSource::Sha(oid) => vec![Cow::Owned(oid.to_string())],
             LogSource::Path(path) => vec![
                 Cow::Borrowed("--follow"),
@@ -909,6 +1431,29 @@ pub trait GitRepository: Send + Sync {
         env: Arc<HashMap<String, String>>,
     ) -> BoxFuture<'_, Result<()>>;
 
+    fn graph_operation(
+        &self,
+        _request: GraphOperationRequest,
+        _askpass: AskPassDelegate,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {
+        async { anyhow::bail!("Graph operations are not supported by this repository backend") }
+            .boxed()
+    }
+
+    fn rebase_commits(&self, _upstream: Oid) -> BoxFuture<'_, Result<Vec<RebaseStep>>> {
+        async { anyhow::bail!("Interactive rebase is not supported by this repository backend") }
+            .boxed()
+    }
+
+    fn rebase(
+        &self,
+        _action: RebaseAction,
+        _env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<String>> {
+        async { anyhow::bail!("Rebase is not supported by this repository backend") }.boxed()
+    }
+
     fn checkout_files(
         &self,
         commit: String,
@@ -917,6 +1462,11 @@ pub trait GitRepository: Send + Sync {
     ) -> BoxFuture<'_, Result<()>>;
 
     fn show(&self, commit: String) -> BoxFuture<'_, Result<CommitDetails>>;
+
+    fn compare_commits(&self, _base: Oid, _head: Option<Oid>) -> BoxFuture<'_, Result<CommitDiff>> {
+        async { anyhow::bail!("Commit comparison is not supported by this repository backend") }
+            .boxed()
+    }
 
     fn load_commit(
         &self,
@@ -1445,6 +1995,51 @@ impl GitRepository for RealGitRepository {
             .boxed()
     }
 
+    fn compare_commits(&self, base: Oid, head: Option<Oid>) -> BoxFuture<'_, Result<CommitDiff>> {
+        let git = self.git_binary_in_worktree();
+        async move {
+            let git = git?;
+            let mut arguments = vec![
+                "diff".to_string(),
+                "--raw".into(),
+                "--no-abbrev".into(),
+                "-z".into(),
+                "--no-renames".into(),
+                base.to_string(),
+            ];
+            if let Some(head) = head {
+                arguments.push(head.to_string());
+            }
+            arguments.push("--".into());
+            let raw = git.run(&arguments).await?;
+            let directory = head.is_none().then_some(git.working_directory.as_ref());
+            let mut diff = load_raw_commit_diff(&git, &raw, directory).await?;
+            if let Some(directory) = directory {
+                let untracked = git
+                    .run(&["ls-files", "--others", "--exclude-standard", "-z"])
+                    .await?;
+                for path in untracked.split('\0').filter(|path| !path.is_empty()) {
+                    let content = read_worktree_diff_content(&git, directory, path).await?;
+                    let path = RepoPath::new(path)?;
+                    if let Some(file) = diff.files.iter_mut().find(|file| file.path == path) {
+                        file.is_binary |= is_binary_content(&content);
+                        file.new_content = Some(content);
+                    } else {
+                        diff.files.push(CommitFile {
+                            path,
+                            old_content: None,
+                            is_binary: is_binary_content(&content),
+                            new_content: Some(content),
+                        });
+                    }
+                }
+                diff.files.sort_by(|a, b| a.path.cmp(&b.path));
+            }
+            Ok(diff)
+        }
+        .boxed()
+    }
+
     fn load_commit(
         &self,
         commit: String,
@@ -1487,75 +2082,7 @@ impl GitRepository for RealGitRepository {
                 String::from_utf8_lossy(&show_output.stderr)
             );
 
-            let show_stdout = String::from_utf8_lossy(&show_output.stdout);
-            let changes = parse_git_diff_raw(&show_stdout);
-
-            let mut cat_file_process = git
-                .build_command(&["cat-file", "--batch=%(objectsize)"])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .context("starting git cat-file process")?;
-
-            let mut files = Vec::<CommitFile>::new();
-            let stdin = cat_file_process
-                .stdin
-                .take()
-                .context("git cat-file process has no stdin")?;
-            let stdout = cat_file_process
-                .stdout
-                .take()
-                .context("git cat-file process has no stdout")?;
-            let mut stdin = BufWriter::with_capacity(512, stdin);
-            let mut stdout = BufReader::new(stdout);
-            let mut info_line = String::new();
-            let mut newline = [b'\0'];
-            for change in changes {
-                let change = change?;
-                let path = change.path;
-                // git-show outputs `/`-delimited paths even on Windows.
-                let Some(rel_path) = RelPath::from_unix_str(path).log_err() else {
-                    continue;
-                };
-
-                let objects = [change.new_object, change.old_object];
-                let mut has_blobs = false;
-                for object in objects.iter().flatten() {
-                    if object.kind == CommitDiffObjectKind::Blob {
-                        stdin.write_all(object.oid.as_bytes()).await?;
-                        stdin.write_all(b"\n").await?;
-                        has_blobs = true;
-                    }
-                }
-                if has_blobs {
-                    stdin.flush().await?;
-                }
-
-                let [new_object, old_object] = objects;
-                let new_object =
-                    load_commit_object(new_object, &mut stdout, &mut info_line, &mut newline)
-                        .await?;
-                let old_object =
-                    load_commit_object(old_object, &mut stdout, &mut info_line, &mut newline)
-                        .await?;
-                let is_binary = new_object.as_ref().is_some_and(|object| object.is_binary)
-                    || old_object.as_ref().is_some_and(|object| object.is_binary);
-                let new_content = new_object.map(|object| object.content);
-                let old_content = old_object.map(|object| object.content);
-
-                files.push(CommitFile {
-                    path: RepoPath(Arc::from(rel_path)),
-                    old_content,
-                    new_content,
-                    is_binary,
-                })
-            }
-
-            Ok(CommitDiff {
-                files,
-                is_shallow_boundary: false,
-            })
+            load_raw_commit_diff(&git, &String::from_utf8_lossy(&show_output.stdout), None).await
         })
         .boxed()
     }
@@ -1585,6 +2112,220 @@ impl GitRepository for RealGitRepository {
                 String::from_utf8_lossy(&output.stderr),
             );
             Ok(())
+        }
+        .boxed()
+    }
+
+    fn graph_operation(
+        &self,
+        request: GraphOperationRequest,
+        askpass: AskPassDelegate,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<RemoteCommandOutput>> {
+        let git = self.git_binary_in_worktree();
+        let executor = self.executor.clone();
+        async move {
+            let git = git?;
+            let head = git.run(&["rev-parse", "--verify", "HEAD"]).await.ok();
+            let branch = git.run(&["symbolic-ref", "--quiet", "HEAD"]).await.ok();
+            anyhow::ensure!(
+                head.as_deref().map(str::trim)
+                    == request
+                        .expected_head
+                        .as_ref()
+                        .map(|head| head.to_string())
+                        .as_deref(),
+                "HEAD changed after confirmation. Review the operation and retry."
+            );
+            anyhow::ensure!(
+                branch.as_deref().map(str::trim) == request.expected_branch.as_deref(),
+                "The checked out branch changed after confirmation. Review the operation and retry."
+            );
+            let operation = request.operation;
+            if let GraphOperation::CheckoutBranch { name } = &operation {
+                self.change_branch(name.clone()).await?;
+                return Ok(RemoteCommandOutput {
+                    stdout: String::new(),
+                    stderr: String::new(),
+                });
+            }
+
+            if let GraphOperation::ApplyStash {
+                index,
+                expected_oid,
+                ..
+            }
+            | GraphOperation::DropStash {
+                index,
+                expected_oid,
+            }
+            | GraphOperation::BranchFromStash {
+                index,
+                expected_oid,
+                ..
+            } = &operation
+            {
+                let current = git
+                    .run(&["rev-parse", &format!("stash@{{{index}}}")])
+                    .await?;
+                anyhow::ensure!(
+                    current.trim() == expected_oid.to_string(),
+                    "The stash list changed after confirmation. Select the stash again."
+                );
+            }
+
+            match &operation {
+                GraphOperation::CreateBranch { name, .. }
+                | GraphOperation::BranchFromStash { name, .. } => {
+                    git.run(&["check-ref-format", "--branch", name]).await?;
+                }
+                GraphOperation::RenameBranch { new_name, .. } => {
+                    git.run(&["check-ref-format", "--branch", new_name]).await?;
+                }
+                GraphOperation::AddTag { name, .. } => {
+                    git.run(&["check-ref-format", &format!("refs/tags/{name}")])
+                        .await?;
+                }
+                _ => {}
+            }
+            let arguments = operation.arguments();
+            let mut command = git.build_command(&arguments);
+            command
+                .envs(env.iter())
+                .env("GIT_EDITOR", "true")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            run_git_command(env, askpass, command, executor).await
+        }
+        .boxed()
+    }
+
+    fn rebase_commits(&self, upstream: Oid) -> BoxFuture<'_, Result<Vec<RebaseStep>>> {
+        let git = self.git_binary_in_worktree();
+        async move {
+            let output = git?
+                .run(&[
+                    "log",
+                    "--reverse",
+                    "--topo-order",
+                    "--no-merges",
+                    "--format=%H%x00%s",
+                    &format!("{upstream}..HEAD"),
+                    "--",
+                ])
+                .await?;
+            output
+                .lines()
+                .map(|line| {
+                    let (sha, subject) = line
+                        .split_once('\0')
+                        .context("Invalid rebase commit data")?;
+                    Ok(RebaseStep {
+                        sha: sha.parse()?,
+                        subject: subject.to_string().into(),
+                        action: RebaseStepAction::Pick,
+                    })
+                })
+                .collect()
+        }
+        .boxed()
+    }
+
+    fn rebase(
+        &self,
+        action: RebaseAction,
+        env: Arc<HashMap<String, String>>,
+    ) -> BoxFuture<'_, Result<String>> {
+        let git = self.git_binary_in_worktree();
+        async move {
+            let git = git?;
+            let mut arguments = vec!["rebase".to_string()];
+            let mut todo_file = None;
+            let action = if let RebaseAction::Interactive {
+                upstream,
+                expected_head,
+                expected_branch,
+                steps,
+            } = action
+            {
+                let commits = self.rebase_commits(upstream).await?;
+                let todo = rebase_todo(&steps, &commits)?;
+                let file = tempfile::NamedTempFile::new()?;
+                smol::fs::write(file.path(), todo).await?;
+                todo_file = Some(file);
+                arguments.push("--interactive".into());
+                RebaseAction::Onto {
+                    upstream,
+                    expected_head,
+                    expected_branch,
+                }
+            } else {
+                action
+            };
+            match action {
+                RebaseAction::Onto {
+                    upstream,
+                    expected_head,
+                    expected_branch,
+                } => {
+                    let head = git.run(&["rev-parse", "HEAD"]).await?;
+                    anyhow::ensure!(
+                        head.trim() == expected_head.to_string(),
+                        "HEAD changed after confirmation. Review the current branch and retry."
+                    );
+                    let branch = git
+                        .run(&["symbolic-ref", "--quiet", "HEAD"])
+                        .await
+                        .context("Check out a branch before rebasing")?;
+                    anyhow::ensure!(
+                        branch.trim() == expected_branch.as_ref(),
+                        "The checked out branch changed after confirmation. Review it and retry."
+                    );
+                    let status = git
+                        .run(&["status", "--porcelain", "--untracked-files=all"])
+                        .await?;
+                    anyhow::ensure!(
+                        status.trim().is_empty(),
+                        "Commit or stash your uncommitted changes before rebasing."
+                    );
+                    arguments.extend([
+                        "--no-autostash".to_string(),
+                        "--no-update-refs".to_string(),
+                        upstream.to_string(),
+                    ]);
+                }
+                RebaseAction::Interactive { .. } => {
+                    anyhow::bail!("Interactive rebase plan was not prepared")
+                }
+                RebaseAction::Continue => arguments.push("--continue".to_string()),
+                RebaseAction::Skip => arguments.push("--skip".to_string()),
+                RebaseAction::Abort => arguments.push("--abort".to_string()),
+            }
+            let mut command = git.build_command(&arguments);
+            if let Some(file) = &todo_file {
+                command
+                    .env(
+                        "GIT_SEQUENCE_EDITOR",
+                        "sh -c 'cat \"$ZED_REBASE_TODO\" > \"$1\"' --",
+                    )
+                    .env("ZED_REBASE_TODO", file.path());
+            }
+            let output = command
+                .envs(env.iter())
+                .env("GIT_EDITOR", "true")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .stdin(Stdio::null())
+                .output()
+                .await?;
+            let message = format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            anyhow::ensure!(output.status.success(), "{message}");
+            Ok(message)
         }
         .boxed()
     }
@@ -4294,6 +5035,457 @@ mod tests {
     use super::*;
     use gpui::TestAppContext;
 
+    fn rebase_test_environment() -> Arc<HashMap<String, String>> {
+        Arc::new(HashMap::from_iter([
+            ("GIT_CONFIG_GLOBAL".into(), "".into()),
+            ("GIT_CONFIG_SYSTEM".into(), "".into()),
+            ("GIT_COMMITTER_NAME".into(), "test".into()),
+            ("GIT_COMMITTER_EMAIL".into(), "test@zed.dev".into()),
+        ]))
+    }
+
+    fn rebase_test_action(path: &Path) -> RebaseAction {
+        RebaseAction::Onto {
+            upstream: git_command_output(path, ["rev-parse", "main"])
+                .parse()
+                .unwrap(),
+            expected_head: git_command_output(path, ["rev-parse", "HEAD"])
+                .parse()
+                .unwrap(),
+            expected_branch: "refs/heads/feature".into(),
+        }
+    }
+
+    #[gpui::test]
+    async fn test_rebase_guards_and_success(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git_init_repo(path);
+        git_command(path, ["commit", "--allow-empty", "-m", "base"]);
+        git_command(path, ["checkout", "-b", "feature"]);
+        fs::write(path.join("feature.txt"), "feature").unwrap();
+        git_command(path, ["add", "."]);
+        git_command(path, ["commit", "-m", "feature"]);
+        git_command(path, ["checkout", "main"]);
+        fs::write(path.join("main.txt"), "main").unwrap();
+        git_command(path, ["add", "."]);
+        git_command(path, ["commit", "-m", "main"]);
+        git_command(path, ["checkout", "feature"]);
+        let repository =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+        let action = rebase_test_action(path);
+        let original_head = git_command_output(path, ["rev-parse", "HEAD"]);
+
+        fs::write(path.join("untracked.txt"), "keep me").unwrap();
+        let error = repository
+            .rebase(action.clone(), rebase_test_environment())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("Commit or stash"));
+        assert_eq!(
+            git_command_output(path, ["rev-parse", "HEAD"]),
+            original_head
+        );
+        fs::remove_file(path.join("untracked.txt")).unwrap();
+
+        git_command(path, ["checkout", "-b", "other"]);
+        let error = repository
+            .rebase(action.clone(), rebase_test_environment())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("branch changed"));
+        git_command(path, ["checkout", "feature"]);
+        git_command(path, ["commit", "--allow-empty", "-m", "another"]);
+        let error = repository
+            .rebase(action, rebase_test_environment())
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("HEAD changed"));
+
+        repository
+            .rebase(rebase_test_action(path), rebase_test_environment())
+            .await
+            .unwrap();
+        git_command(path, ["merge-base", "--is-ancestor", "main", "feature"]);
+        assert_eq!(
+            fs::read_to_string(path.join("feature.txt")).unwrap(),
+            "feature"
+        );
+        assert_eq!(fs::read_to_string(path.join("main.txt")).unwrap(), "main");
+        assert!(git_command_output(path, ["status", "--porcelain"]).is_empty());
+    }
+
+    async fn run_graph_test_operation(
+        repository: &RealGitRepository,
+        path: &Path,
+        operation: GraphOperation,
+        cx: &mut TestAppContext,
+    ) -> Result<RemoteCommandOutput> {
+        let expected_head = Some(git_command_output(path, ["rev-parse", "HEAD"]).parse()?);
+        let expected_branch = Some(git_command_output(path, ["symbolic-ref", "HEAD"]).into());
+        let mut environment = rebase_test_environment().as_ref().clone();
+        environment.insert("GIT_ASKPASS".into(), "true".into());
+        repository
+            .graph_operation(
+                GraphOperationRequest {
+                    operation,
+                    expected_head,
+                    expected_branch,
+                },
+                AskPassDelegate::new(&mut cx.to_async(), |_, _, _| {}),
+                Arc::new(environment),
+            )
+            .await
+    }
+
+    #[gpui::test]
+    async fn test_graph_merge_preserves_branch_message_and_selected_commit(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git_init_repo(path);
+        git_command(path, ["commit", "--allow-empty", "-m", "base"]);
+        git_command(path, ["checkout", "-b", "build/migration"]);
+        git_command(path, ["commit", "--allow-empty", "-m", "migration"]);
+        let selected: Oid = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .unwrap();
+        git_command(path, ["commit", "--allow-empty", "-m", "later commit"]);
+        git_command(path, ["checkout", "main"]);
+        let repository =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+        run_graph_test_operation(
+            &repository,
+            path,
+            GraphOperation::Merge {
+                commit: selected,
+                message: Some("Merge branch 'build/migration'".into()),
+                squash: false,
+                no_fast_forward: true,
+            },
+            cx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            git_command_output(path, ["log", "-1", "--format=%s"]),
+            "Merge branch 'build/migration'"
+        );
+        assert_eq!(
+            git_command_output(path, ["rev-parse", "HEAD^2"]),
+            selected.to_string()
+        );
+    }
+
+    #[gpui::test]
+    async fn test_graph_commit_branch_tag_and_stash_actions(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git_init_repo(path);
+        git_command(path, ["commit", "--allow-empty", "-m", "base"]);
+        let base = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .unwrap();
+        git_command(path, ["checkout", "-b", "feature"]);
+        fs::write(path.join("feature.txt"), "feature").unwrap();
+        git_command(path, ["add", "."]);
+        git_command(path, ["commit", "-m", "feature"]);
+        let feature = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .unwrap();
+        git_command(path, ["checkout", "main"]);
+        let repository =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+        for operation in [
+            GraphOperation::CherryPick {
+                commit: feature,
+                mainline: None,
+                no_commit: false,
+            },
+            GraphOperation::Revert {
+                commit: feature,
+                mainline: None,
+                no_commit: false,
+            },
+            GraphOperation::CreateBranch {
+                name: "scratch".into(),
+                commit: base,
+                checkout: false,
+            },
+            GraphOperation::RenameBranch {
+                old_name: "scratch".into(),
+                new_name: "renamed".into(),
+            },
+            GraphOperation::DeleteBranch {
+                name: "renamed".into(),
+                force: false,
+            },
+            GraphOperation::AddTag {
+                name: "test-tag".into(),
+                commit: base,
+                message: Some("An annotation".into()),
+            },
+            GraphOperation::DeleteTag {
+                name: "test-tag".into(),
+            },
+        ] {
+            run_graph_test_operation(&repository, path, operation, cx)
+                .await
+                .unwrap();
+        }
+        assert!(!path.join("feature.txt").exists());
+        assert!(git_command_output(path, ["tag", "--list"]).is_empty());
+        fs::write(path.join("untracked.txt"), "preserve me").unwrap();
+        run_graph_test_operation(
+            &repository,
+            path,
+            GraphOperation::Stash {
+                message: "test".into(),
+                include_untracked: true,
+            },
+            cx,
+        )
+        .await
+        .unwrap();
+        let stash_oid = git_command_output(path, ["rev-parse", "stash@{0}"])
+            .parse()
+            .unwrap();
+        assert!(!path.join("untracked.txt").exists());
+        run_graph_test_operation(
+            &repository,
+            path,
+            GraphOperation::ApplyStash {
+                index: 0,
+                expected_oid: stash_oid,
+                pop: true,
+                restore_index: false,
+            },
+            cx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            fs::read_to_string(path.join("untracked.txt")).unwrap(),
+            "preserve me"
+        );
+        assert!(git_command_output(path, ["stash", "list"]).is_empty());
+        run_graph_test_operation(&repository, path, GraphOperation::Clean, cx)
+            .await
+            .unwrap();
+        assert!(!path.join("untracked.txt").exists());
+    }
+
+    #[gpui::test]
+    async fn test_graph_comparison_includes_binary_deleted_and_untracked_files(
+        cx: &mut TestAppContext,
+    ) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git_init_repo(path);
+        fs::write(path.join("changed.txt"), "before\n").unwrap();
+        fs::write(path.join("deleted.txt"), "delete me\n").unwrap();
+        fs::write(path.join("binary.dat"), [0, 1, 2]).unwrap();
+        git_command(path, ["add", "."]);
+        git_command(path, ["commit", "-m", "base"]);
+        let base = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .unwrap();
+        fs::write(path.join("changed.txt"), "after\n").unwrap();
+        fs::remove_file(path.join("deleted.txt")).unwrap();
+        fs::write(path.join("binary.dat"), [0, 3, 4]).unwrap();
+        git_command(path, ["add", "."]);
+        git_command(path, ["commit", "-m", "changes"]);
+        let head = git_command_output(path, ["rev-parse", "HEAD"])
+            .parse()
+            .unwrap();
+        let repository =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+        let diff = repository.compare_commits(base, Some(head)).await.unwrap();
+        assert_eq!(diff.files.len(), 3);
+        let changed = diff
+            .files
+            .iter()
+            .find(|file| file.path.as_unix_str() == "changed.txt")
+            .unwrap();
+        assert_eq!(changed.old_content.as_deref(), Some(b"before\n".as_slice()));
+        assert_eq!(changed.new_content.as_deref(), Some(b"after\n".as_slice()));
+        assert!(
+            diff.files
+                .iter()
+                .find(|file| file.path.as_unix_str() == "binary.dat")
+                .unwrap()
+                .is_binary
+        );
+        assert!(
+            diff.files
+                .iter()
+                .find(|file| file.path.as_unix_str() == "deleted.txt")
+                .unwrap()
+                .new_content
+                .is_none()
+        );
+        fs::write(path.join("changed.txt"), "working tree\n").unwrap();
+        fs::write(path.join("untracked.txt"), "new\n").unwrap();
+        let diff = repository.compare_commits(base, None).await.unwrap();
+        assert_eq!(diff.files.len(), 4);
+        let changed = diff
+            .files
+            .iter()
+            .find(|file| file.path.as_unix_str() == "changed.txt")
+            .unwrap();
+        assert_eq!(
+            changed.new_content.as_deref(),
+            Some(b"working tree\n".as_slice())
+        );
+        let untracked = diff
+            .files
+            .iter()
+            .find(|file| file.path.as_unix_str() == "untracked.txt")
+            .unwrap();
+        assert!(untracked.old_content.is_none());
+        assert_eq!(untracked.new_content.as_deref(), Some(b"new\n".as_slice()));
+
+        fs::write(path.join("deleted.txt"), "recreated\n").unwrap();
+        let diff = repository.compare_commits(base, None).await.unwrap();
+        assert_eq!(diff.files.len(), 4);
+        let recreated = diff
+            .files
+            .iter()
+            .find(|file| file.path.as_unix_str() == "deleted.txt")
+            .unwrap();
+        assert_eq!(
+            recreated.old_content.as_deref(),
+            Some(b"delete me\n".as_slice())
+        );
+        assert_eq!(
+            recreated.new_content.as_deref(),
+            Some(b"recreated\n".as_slice())
+        );
+    }
+
+    #[gpui::test]
+    async fn test_rebase_interactive_plan(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path();
+        git_init_repo(path);
+        git_command(path, ["commit", "--allow-empty", "-m", "base"]);
+        git_command(path, ["checkout", "-b", "feature"]);
+        for name in ["first", "second", "third", "fourth"] {
+            fs::write(path.join(name), name).unwrap();
+            git_command(path, ["add", "."]);
+            git_command(path, ["commit", "-m", name]);
+        }
+        let repository =
+            RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                .unwrap();
+        let upstream = git_command_output(path, ["rev-parse", "main"])
+            .parse()
+            .unwrap();
+        let mut steps = repository.rebase_commits(upstream).await.unwrap();
+        assert_eq!(steps.len(), 4);
+        let commits = steps.clone();
+        steps[0].action = RebaseStepAction::Fixup;
+        assert!(rebase_todo(&steps, &commits).is_err());
+        steps[0].action = RebaseStepAction::Pick;
+        steps.swap(0, 1);
+        steps[1].action = RebaseStepAction::Fixup;
+        steps[3].action = RebaseStepAction::Drop;
+        repository
+            .rebase(
+                RebaseAction::Interactive {
+                    upstream,
+                    expected_head: git_command_output(path, ["rev-parse", "HEAD"])
+                        .parse()
+                        .unwrap(),
+                    expected_branch: "refs/heads/feature".into(),
+                    steps,
+                },
+                rebase_test_environment(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            git_command_output(path, ["log", "--format=%s", "main..HEAD"]),
+            "third\nsecond"
+        );
+        assert!(path.join("first").exists());
+        assert!(path.join("second").exists());
+        assert!(!path.join("fourth").exists());
+        assert!(git_command_output(path, ["status", "--porcelain"]).is_empty());
+    }
+
+    #[gpui::test]
+    async fn test_rebase_conflict_recovery(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        for recovery in [
+            RebaseAction::Continue,
+            RebaseAction::Skip,
+            RebaseAction::Abort,
+        ] {
+            let directory = tempfile::tempdir().unwrap();
+            let path = directory.path();
+            git_init_repo(path);
+            fs::write(path.join("file.txt"), "base\n").unwrap();
+            git_command(path, ["add", "."]);
+            git_command(path, ["commit", "-m", "base"]);
+            git_command(path, ["checkout", "-b", "feature"]);
+            fs::write(path.join("file.txt"), "feature\n").unwrap();
+            git_command(path, ["commit", "-am", "feature"]);
+            let original_head = git_command_output(path, ["rev-parse", "HEAD"]);
+            git_command(path, ["checkout", "main"]);
+            fs::write(path.join("file.txt"), "main\n").unwrap();
+            git_command(path, ["commit", "-am", "main"]);
+            git_command(path, ["checkout", "feature"]);
+            let repository =
+                RealGitRepository::new(&path.join(".git"), None, Some("git".into()), cx.executor())
+                    .unwrap();
+            assert!(
+                repository
+                    .rebase(rebase_test_action(path), rebase_test_environment())
+                    .await
+                    .is_err()
+            );
+            assert!(!git_command_output(path, ["ls-files", "--unmerged"]).is_empty());
+            if matches!(recovery, RebaseAction::Continue) {
+                fs::write(path.join("file.txt"), "resolved\n").unwrap();
+                git_command(path, ["add", "file.txt"]);
+            }
+            repository
+                .rebase(recovery.clone(), rebase_test_environment())
+                .await
+                .unwrap();
+            match recovery {
+                RebaseAction::Abort => assert_eq!(
+                    git_command_output(path, ["rev-parse", "HEAD"]),
+                    original_head
+                ),
+                RebaseAction::Continue => {
+                    git_command(path, ["merge-base", "--is-ancestor", "main", "feature"]);
+                    assert_eq!(
+                        fs::read_to_string(path.join("file.txt")).unwrap(),
+                        "resolved\n"
+                    );
+                }
+                RebaseAction::Skip => assert_eq!(
+                    git_command_output(path, ["rev-parse", "HEAD"]),
+                    git_command_output(path, ["rev-parse", "main"])
+                ),
+                RebaseAction::Onto { .. } | RebaseAction::Interactive { .. } => unreachable!(),
+            }
+            assert!(git_command_output(path, ["status", "--porcelain"]).is_empty());
+        }
+    }
+
     #[test]
     fn test_commit_hash_search_query_accepts_sha1_and_sha256_hashes() {
         assert_eq!(
@@ -5452,6 +6644,7 @@ mod tests {
         for source in [
             LogSource::All,
             LogSource::Branch("docs/rewrite".into()),
+            LogSource::Branches(vec!["main".into(), "origin/feature".into()]),
             LogSource::Sha(Oid::from_str("0000000000000000000000000000000000000000").unwrap()),
         ] {
             let args = source.get_args();

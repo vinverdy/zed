@@ -49,7 +49,7 @@ use zed_actions::{
 use theme::AccentColors;
 use time::{OffsetDateTime, UtcOffset, format_description::BorrowedFormatItem};
 use ui::{
-    Chip, ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, DiffStat, Divider,
+    Checkbox, Chip, ColumnWidthConfig, CommonAnimationExt as _, ContextMenu, DiffStat, Divider,
     HeaderResizeInfo, HighlightedLabel, IndentGuideColors, ListItem, ListItemSpacing,
     RedistributableColumnsState, ScrollableHandle, Table, TableInteractionState,
     TableRenderContext, TableResizeBehavior, Tooltip, WithScrollbar, bind_redistributable_columns,
@@ -91,6 +91,171 @@ impl CopiedState {
 
     fn mark_copied(&mut self) {
         self.copied_at = Some(Instant::now());
+    }
+}
+
+struct GraphBranchFilter {
+    graph: WeakEntity<GitGraph>,
+    branches: Arc<[git::repository::Branch]>,
+    selected: Vec<SharedString>,
+    query: Entity<Editor>,
+}
+impl GraphBranchFilter {
+    fn apply_source(&self, source: LogSource, cx: &mut Context<Self>) {
+        self.graph
+            .update(cx, |graph, cx| graph.set_log_source(source, cx))
+            .log_err();
+        cx.emit(DismissEvent);
+    }
+
+    fn new(
+        graph: WeakEntity<GitGraph>,
+        branches: Arc<[git::repository::Branch]>,
+        selected: Vec<SharedString>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let query = cx.new(|cx| {
+            let mut editor = Editor::single_line(window, cx);
+            editor.set_placeholder_text(
+                "Search branch names or a glob, such as feature/*",
+                window,
+                cx,
+            );
+            editor
+        });
+        cx.subscribe(&query, |_, _, _: &editor::EditorEvent, cx| cx.notify())
+            .detach();
+        Self {
+            graph,
+            branches,
+            selected,
+            query,
+        }
+    }
+}
+impl ModalView for GraphBranchFilter {}
+impl EventEmitter<DismissEvent> for GraphBranchFilter {}
+impl Focusable for GraphBranchFilter {
+    fn focus_handle(&self, cx: &App) -> FocusHandle {
+        self.query.focus_handle(cx)
+    }
+}
+impl Render for GraphBranchFilter {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let query = self.query.read(cx).text(cx).to_lowercase();
+        let matcher = globset::Glob::new(&query)
+            .ok()
+            .map(|glob| glob.compile_matcher());
+        let visible: Vec<_> = self
+            .branches
+            .iter()
+            .enumerate()
+            .filter(|(_, branch)| {
+                branch.name().to_lowercase().contains(&query)
+                    || matcher
+                        .as_ref()
+                        .is_some_and(|matcher| matcher.is_match(branch.name().to_lowercase()))
+            })
+            .map(|(index, branch)| (index, branch.clone()))
+            .collect();
+        let visible_refs: Vec<_> = visible
+            .iter()
+            .map(|(_, branch)| branch.ref_name.clone())
+            .collect();
+        v_flex()
+            .elevation_3(cx)
+            .w(rems(36.))
+            .p_4()
+            .gap_2()
+            .on_action(cx.listener(|_, _: &menu::Cancel, _, cx| cx.emit(DismissEvent)))
+            .child(Headline::new("Filter Branches").size(HeadlineSize::Small))
+            .child(Label::new("Choose which branches appear in the graph. This does not switch your working branch.").color(Color::Muted).size(LabelSize::Small))
+            .child(div().px_2().py_2().rounded_md().border_1().border_color(cx.theme().colors().border).bg(cx.theme().colors().editor_background).child(self.query.clone()))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(Button::new("all-branches", "All branches").on_click(cx.listener(|this, _, _, cx| {
+                        this.apply_source(LogSource::All, cx);
+                    })))
+                    .child(Button::new("current-branch", "Current branch").on_click(cx.listener(|this, _, _, cx| {
+                        this.apply_source(LogSource::Branch("HEAD".into()), cx);
+                    })))
+                    .child(
+                        Button::new("select-visible-branches", "Select Matching").on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                for branch in &visible_refs {
+                                    if !this.selected.contains(branch) {
+                                        this.selected.push(branch.clone());
+                                    }
+                                }
+                                cx.notify();
+                            }),
+                        ),
+                    )
+                    .child(
+                        Button::new("clear-selected-branches", "Clear Selection").on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.selected.clear();
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .when(visible.is_empty(), |this| this.child(Label::new("No branches match this search.").color(Color::Muted)))
+            .child(
+                v_flex()
+                    .id("graph-filter-branches")
+                    .gap_1()
+                    .max_h(rems(24.))
+                    .overflow_y_scroll()
+                    .children(visible.into_iter().map(|(index, branch)| {
+                        let selected = self.selected.contains(&branch.ref_name);
+                        let branch_ref = branch.ref_name.clone();
+                        Checkbox::new(("graph-filter-branch", index), selected.into())
+                        .label(format!("{}{}", branch.name(), if branch.is_remote() { " (remote)" } else { "" }))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(index) = this
+                                .selected
+                                .iter()
+                                .position(|name| name == &branch_ref)
+                            {
+                                this.selected.remove(index);
+                            } else {
+                                this.selected.push(branch_ref.clone());
+                            }
+                            cx.notify();
+                        }))
+                    })),
+            )
+            .child(
+                h_flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        Label::new(format!("{} selected", self.selected.len())).color(Color::Muted),
+                    )
+                    .child(
+                        Button::new("cancel-branch-filter", "Cancel")
+                            .on_click(cx.listener(|_, _, _, cx| cx.emit(DismissEvent))),
+                    )
+                    .child(
+                        Button::new("apply-branch-filter", "Apply Filter")
+                            .style(ButtonStyle::Tinted(ui::TintColor::Accent))
+                            .disabled(self.selected.is_empty())
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if this.selected.is_empty() {
+                                    return;
+                                }
+                                let source = if this.selected.len() == 1 {
+                                    LogSource::Branch(this.selected[0].clone())
+                                } else {
+                                    LogSource::Branches(this.selected.clone())
+                                };
+                                this.apply_source(source, cx);
+                            })),
+                    ),
+            )
     }
 }
 
@@ -589,6 +754,14 @@ actions!(
         ScrollDown,
         /// Toggles the selected commit's changed files between flat and tree views.
         ToggleChangedFilesView,
+        /// Scrolls to the current HEAD commit.
+        ScrollToHead,
+        /// Reloads the repository graph.
+        Refresh,
+        /// Selects the next stash in the graph.
+        NextStash,
+        /// Selects the previous stash in the graph.
+        PreviousStash,
     ]
 );
 
@@ -1314,6 +1487,7 @@ pub struct GitGraph {
     /// hidden regardless of whether the table is resizable. `true` means the column is hidden.
     column_visibility: TableRow<bool>,
     selected_entry_idx: Option<usize>,
+    working_tree_selected: bool,
     hovered_entry_idx: Option<usize>,
     graph_canvas_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     log_source: LogSource,
@@ -1333,6 +1507,316 @@ pub struct GitGraph {
 }
 
 impl GitGraph {
+    fn select_branch_filter(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_multi_branch_filter(window, cx);
+    }
+
+    fn set_log_source(&mut self, source: LogSource, cx: &mut Context<Self>) {
+        self.log_source = source;
+        self.selected_entry_idx = None;
+        self.pending_select_sha = None;
+        self.selected_commit_diff = None;
+        self.selected_commit_diff_stats = None;
+        self.working_tree_selected = false;
+        self.hovered_entry_idx = None;
+        self.changed_files_expanded_dirs.clear();
+        self.table_interaction_state.update(cx, |state, cx| {
+            state.scroll_handle.scroll_to_item(0, ScrollStrategy::Top);
+            cx.notify();
+        });
+        self.selected_commit_message = None;
+        self._commit_diff_task = None;
+        self._selected_commit_message_task = None;
+        self.invalidate_state(cx);
+        self.fetch_initial_graph_data(cx);
+    }
+
+    fn open_multi_branch_filter(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let branches = repository.read(cx).branch_list.clone();
+        let selected = match &self.log_source {
+            LogSource::Branch(branch) if branch == "HEAD" => branches
+                .iter()
+                .filter(|branch| branch.is_head)
+                .map(|branch| branch.ref_name.clone())
+                .collect(),
+            LogSource::Branch(branch) => vec![branch.clone()],
+            LogSource::Branches(branches) => branches.clone(),
+            _ => branches
+                .iter()
+                .map(|branch| branch.ref_name.clone())
+                .collect(),
+        };
+        let graph = cx.weak_entity();
+        self.workspace
+            .update(cx, |workspace, cx| {
+                workspace.toggle_modal(window, cx, |window, cx| {
+                    GraphBranchFilter::new(graph, branches, selected, window, cx)
+                });
+            })
+            .log_err();
+    }
+
+    fn select_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let mut repositories: Vec<_> = self
+            .git_store
+            .read(cx)
+            .repositories()
+            .values()
+            .cloned()
+            .collect();
+        repositories.sort_by_key(|repository| repository.read(cx).display_name());
+        let labels = repositories
+            .iter()
+            .map(|repository| {
+                repository
+                    .read(cx)
+                    .work_directory_abs_path
+                    .to_string_lossy()
+                    .to_string()
+                    .into()
+            })
+            .collect();
+        let selection =
+            crate::picker_prompt::prompt("Repository", labels, self.workspace.clone(), window, cx);
+        cx.spawn(async move |this, cx| {
+            let Some(index) = selection.await else { return };
+            let Some(repository) = repositories.get(index) else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                this.repo_id = repository.read(cx).id;
+                repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+                this.set_log_source(LogSource::All, cx);
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn scroll_to_head(&mut self, _: &ScrollToHead, _: &mut Window, cx: &mut Context<Self>) {
+        let Some(sha) = self.get_repository(cx).and_then(|repository| {
+            repository
+                .read(cx)
+                .head_commit
+                .as_ref()
+                .and_then(|commit| commit.sha.parse::<Oid>().ok())
+        }) else {
+            return;
+        };
+        self.select_commit_by_sha(sha, cx);
+    }
+
+    fn show_saved_stashes(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let entries = repository.read(cx).cached_stash().entries;
+        let labels = entries
+            .iter()
+            .map(|entry| {
+                SharedString::from(format!("stash@{{{}}} — {}", entry.index, entry.message))
+            })
+            .collect();
+        let selection = crate::picker_prompt::prompt(
+            "Saved stashes",
+            labels,
+            self.workspace.clone(),
+            window,
+            cx,
+        );
+        cx.spawn(async move |this, cx| {
+            let Some(index) = selection.await else {
+                return;
+            };
+            let Some(entry) = entries.get(index) else {
+                return;
+            };
+            this.update(cx, |this, cx| {
+                if !this
+                    .graph_data
+                    .commits
+                    .iter()
+                    .any(|commit| commit.data.sha == entry.oid)
+                {
+                    this.set_log_source(LogSource::Sha(entry.oid), cx);
+                }
+                this.select_commit_by_sha(entry.oid, cx);
+            })
+            .log_err();
+        })
+        .detach();
+    }
+
+    fn select_stash(&mut self, previous: bool, cx: &mut Context<Self>) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let stash = repository.read(cx).cached_stash();
+        let indices: Vec<_> = self
+            .graph_data
+            .commits
+            .iter()
+            .enumerate()
+            .filter(|(_, commit)| {
+                stash
+                    .entries
+                    .iter()
+                    .any(|stash| stash.oid == commit.data.sha)
+            })
+            .map(|(index, _)| index)
+            .collect();
+        let target = if previous {
+            indices
+                .iter()
+                .rev()
+                .find(|&&index| {
+                    self.selected_entry_idx
+                        .is_none_or(|selected| index < selected)
+                })
+                .or_else(|| indices.last())
+        } else {
+            indices
+                .iter()
+                .find(|&&index| {
+                    self.selected_entry_idx
+                        .is_none_or(|selected| index > selected)
+                })
+                .or_else(|| indices.first())
+        };
+        if let Some(&index) = target {
+            self.select_entry(index, ScrollStrategy::Center, cx);
+        }
+    }
+
+    fn render_repository_toolbar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let label = match &self.log_source {
+            LogSource::All => "All branches".to_string(),
+            LogSource::Branch(branch) => branch.to_string(),
+            LogSource::Branches(branches) => format!("{} branches", branches.len()),
+            LogSource::Sha(sha) => sha.display_short(),
+            LogSource::Path(path) => path.as_std_path().display().to_string(),
+        };
+        let repository = self.get_repository(cx);
+        let changed_files = self.changed_file_count(cx);
+        let stash_count = repository.as_ref().map_or(0, |repository| {
+            repository.read(cx).cached_stash().entries.len()
+        });
+        h_flex()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .flex_wrap()
+            .child(
+                Button::new(
+                    "graph-select-repository",
+                    repository
+                        .as_ref()
+                        .map(|repository| repository.read(cx).display_name())
+                        .unwrap_or_else(|| "Repository".into()),
+                )
+                .on_click(cx.listener(|this, _, window, cx| this.select_repository(window, cx))),
+            )
+            .child(Button::new("graph-scroll-to-head", "HEAD").on_click(
+                cx.listener(|this, _, window, cx| this.scroll_to_head(&ScrollToHead, window, cx)),
+            ))
+            .child(
+                Button::new("graph-branch-filter", label).on_click(
+                    cx.listener(|this, _, window, cx| this.select_branch_filter(window, cx)),
+                ),
+            )
+            .child(
+                Button::new(
+                    "graph-working-tree",
+                    format!("Uncommitted changes ({changed_files})"),
+                )
+                .on_click(cx.listener(|this, _, window, cx| {
+                    this.open_working_tree(window, cx);
+                })),
+            )
+            .child(
+                Button::new(
+                    "graph-saved-stashes",
+                    format!("Saved stashes ({stash_count})"),
+                )
+                .disabled(stash_count == 0)
+                .on_click(cx.listener(|this, _, window, cx| this.show_saved_stashes(window, cx))),
+            )
+            .when(self.git_store.read(cx).is_local(), |toolbar| {
+                let workspace = self.workspace.clone();
+                let repository_for_menu = repository.clone();
+                let workspace_for_menu = workspace.clone();
+                let stash_repository = repository.clone();
+                let stash_workspace = workspace.clone();
+                toolbar
+                    .child(
+                        ui::PopoverMenu::new("graph-stash-menu")
+                            .trigger(
+                                Button::new("graph-stash-trigger", "Stash")
+                                    .disabled(changed_files == 0),
+                            )
+                            .menu(move |window, cx| {
+                                let repository = stash_repository.clone()?;
+                                let workspace = stash_workspace.clone();
+                                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                                    crate::graph_actions::stash_actions(menu, repository, workspace)
+                                }))
+                            }),
+                    )
+                    .child(
+                        ui::PopoverMenu::new("graph-repository-menu")
+                            .trigger(Button::new("graph-repository-trigger", "Repository"))
+                            .menu(move |window, cx| {
+                                let repository = repository_for_menu.clone()?;
+                                let workspace = workspace_for_menu.clone();
+                                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                                    crate::graph_actions::repository_actions(
+                                        menu, repository, workspace,
+                                    )
+                                }))
+                            }),
+                    )
+                    .child(
+                        ui::PopoverMenu::new("graph-rebase-menu")
+                            .trigger(Button::new("graph-rebase-trigger", "Rebase"))
+                            .menu(move |window, cx| {
+                                let repository = repository.clone()?;
+                                let workspace = workspace.clone();
+                                Some(ContextMenu::build(window, cx, move |menu, _, _| {
+                                    let mut menu = menu.header("Rebase Recovery");
+                                    for (label, action) in [
+                                        (
+                                            "Continue Rebase…",
+                                            git::repository::RebaseAction::Continue,
+                                        ),
+                                        ("Skip Commit…", git::repository::RebaseAction::Skip),
+                                        ("Abort Rebase…", git::repository::RebaseAction::Abort),
+                                    ] {
+                                        let repository = repository.clone();
+                                        let workspace = workspace.clone();
+                                        menu = menu.entry(label, None, move |window, cx| {
+                                            crate::rebase::run(
+                                                repository.clone(),
+                                                workspace.clone(),
+                                                action.clone(),
+                                                window,
+                                                cx,
+                                            );
+                                        });
+                                    }
+                                    crate::graph_actions::recovery_actions(
+                                        menu.separator(),
+                                        repository,
+                                        workspace,
+                                    )
+                                }))
+                            }),
+                    )
+            })
+    }
+
     fn invalidate_state(&mut self, cx: &mut Context<Self>) {
         self.graph_data.clear();
         self.search_state.matches.clear();
@@ -1562,6 +2046,7 @@ impl GitGraph {
             column_widths,
             column_visibility,
             selected_entry_idx: None,
+            working_tree_selected: false,
             hovered_entry_idx: None,
             graph_canvas_bounds: Rc::new(Cell::new(None)),
             selected_commit_diff: None,
@@ -1655,6 +2140,7 @@ impl GitGraph {
                     }
                 }
             }
+            RepositoryEvent::StatusesChanged => cx.notify(),
             RepositoryEvent::HeadChanged | RepositoryEvent::BranchListChanged => {
                 // Only invalidate if we scanned atleast once,
                 // meaning we are not inside the initial repo loading state
@@ -1664,12 +2150,13 @@ impl GitGraph {
                     self.invalidate_state(cx);
                 }
             }
-            RepositoryEvent::StashEntriesChanged if self.log_source == LogSource::All => {
+            RepositoryEvent::StashEntriesChanged => {
                 // Stash entries initial's scan id is 2, so we don't want to invalidate the graph before that
-                if repository.read(cx).scan_id > 2 {
+                if self.log_source == LogSource::All && repository.read(cx).scan_id > 2 {
                     self.pending_select_sha = None;
                     self.invalidate_state(cx);
                 }
+                cx.notify();
             }
             RepositoryEvent::GraphEvent(_, _) => {}
             _ => {}
@@ -1754,8 +2241,16 @@ impl GitGraph {
         let Some(ref_name) = Self::ref_name_from_decoration(name) else {
             return chip.into_any_element();
         };
+        let checkout_name = name.clone();
         div()
+            .id(SharedString::from(format!("graph-ref-{commit_idx}-{name}")))
             .min_w_0()
+            .on_click(cx.listener(move |this, event: &ClickEvent, window, cx| {
+                if event.click_count() == 2 && !checkout_name.starts_with("tag: ") {
+                    this.checkout_branch_label(&checkout_name, window, cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(chip)
             .on_mouse_down(
                 MouseButton::Right,
@@ -1771,6 +2266,251 @@ impl GitGraph {
                 }),
             )
             .into_any_element()
+    }
+
+    fn checkout_branch_label(&self, decoration: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.git_store.read(cx).is_local() {
+            return;
+        }
+        let Some(reference) = Self::ref_name_from_decoration(decoration) else {
+            return;
+        };
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let branch = repository
+            .read(cx)
+            .branch_list
+            .iter()
+            .find(|branch| branch.name() == reference.as_ref() || branch.ref_name == reference)
+            .filter(|branch| !branch.is_head)
+            .map(|branch| branch.name().to_string());
+        let Some(branch) = branch else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        window
+            .spawn(cx, async move |cx| {
+                let result = repository
+                    .update(cx, |repository, _| repository.change_branch(branch))
+                    .await;
+                let message = match result {
+                    Ok(Ok(())) => return,
+                    Ok(Err(error)) => format!("Could not check out branch: {error:#}"),
+                    Err(error) => format!("Branch checkout cancelled: {error}"),
+                };
+                workspace
+                    .update(cx, |workspace, cx| {
+                        crate::graph_actions::show_message(workspace, &message, cx)
+                    })
+                    .log_err();
+            })
+            .detach();
+    }
+
+    fn changed_file_count(&self, cx: &App) -> usize {
+        self.get_repository(cx).map_or(0, |repository| {
+            repository
+                .read(cx)
+                .status()
+                .filter(|entry| !entry.status.is_ignored())
+                .count()
+        })
+    }
+
+    fn working_tree_changed_file_count(&self, cx: &App) -> usize {
+        if matches!(self.log_source, LogSource::Path(_)) {
+            0
+        } else {
+            self.changed_file_count(cx)
+        }
+    }
+
+    fn open_working_tree(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.working_tree_selected = true;
+        self.selected_entry_idx = None;
+        self.selected_commit_diff = None;
+        self.selected_commit_diff_stats = None;
+        self._commit_diff_task = None;
+        self.selected_commit_message = None;
+        self._selected_commit_message_task = None;
+        self.changed_files_scroll_handle
+            .scroll_to_item(0, ScrollStrategy::Top);
+        cx.notify();
+    }
+
+    fn open_working_tree_diff(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(repository) = self.get_repository(cx) else {
+            return;
+        };
+        let workspace = self.workspace.clone();
+        // Activating another item reads the graph's focus state, so release its
+        // entity update before modifying the workspace.
+        window.defer(cx, move |window, cx| {
+            repository.update(cx, |repository, cx| repository.set_as_active_repository(cx));
+            workspace
+                .update(cx, |workspace, cx| {
+                    crate::project_diff::ProjectDiff::deploy_at(workspace, None, window, cx);
+                })
+                .log_err();
+        });
+    }
+
+    fn render_working_tree_detail_panel(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(repository) = self.get_repository(cx) else {
+            return Empty.into_any_element();
+        };
+        let entries: Vec<_> = repository
+            .read(cx)
+            .status()
+            .filter(|entry| !entry.status.is_ignored())
+            .collect();
+        let count = entries.len();
+        let workspace = self.workspace.clone();
+        v_flex()
+            .min_w(px(300.))
+            .h_full()
+            .flex_basis(DefiniteLength::Fraction(
+                self.commit_details_split_state.read(cx).right_ratio(),
+            ))
+            .bg(cx.theme().colors().editor_background)
+            .child(
+                h_flex()
+                    .p_2()
+                    .justify_between()
+                    .child(Label::new("Uncommitted Changes"))
+                    .child(
+                        IconButton::new("close-working-tree-detail", IconName::Close).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.working_tree_selected = false;
+                                cx.notify();
+                            }),
+                        ),
+                    ),
+            )
+            .child(
+                div()
+                    .px_2()
+                    .child(Label::new(format!("{count} Changed Files"))),
+            )
+            .child(div().px_2().pb_2().child(
+                Label::new("Select a file to open it, including images.").color(Color::Muted),
+            ))
+            .child(Divider::horizontal())
+            .child(
+                div().flex_1().min_h_0().child(
+                    uniform_list("working-tree-files", count, move |range, _, cx| {
+                        range
+                            .map(|index| {
+                                let entry = &entries[index];
+                                let path = repository
+                                    .read(cx)
+                                    .repo_path_to_project_path(&entry.repo_path, cx);
+                                let workspace = workspace.clone();
+                                ListItem::new(index)
+                                    .child(
+                                        h_flex()
+                                            .gap_2()
+                                            .child(git_status_icon(entry.status))
+                                            .child(Label::new(
+                                                entry.repo_path.as_unix_str().to_string(),
+                                            )),
+                                    )
+                                    .on_click(move |_, window, cx| {
+                                        let Some(path) = path.clone() else {
+                                            return;
+                                        };
+                                        let workspace = workspace.clone();
+                                        window.defer(cx, move |window, cx| {
+                                            workspace
+                                                .update(cx, |workspace, cx| {
+                                                    workspace
+                                                        .open_path_preview(
+                                                            path, None, false, false, true, window,
+                                                            cx,
+                                                        )
+                                                        .detach_and_log_err(cx);
+                                                })
+                                                .log_err();
+                                        });
+                                    })
+                                    .into_any_element()
+                            })
+                            .collect()
+                    })
+                    .track_scroll(&self.changed_files_scroll_handle)
+                    .h_full(),
+                ),
+            )
+            .when(count == 0, |this| {
+                this.child(div().p_2().child(Label::new("No uncommitted changes")))
+            })
+            .child(div().p_2().child(
+                Button::new("view-working-tree-diff", "View Changes").on_click(
+                    cx.listener(|this, _, window, cx| this.open_working_tree_diff(window, cx)),
+                ),
+            ))
+            .into_any_element()
+    }
+
+    fn render_working_tree_row(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let changed_files = self.working_tree_changed_file_count(cx);
+        let graph_visible = !self.column_visibility.get(0usize).copied().unwrap_or(false);
+        let graph_fraction = self.preview_column_fractions(window, cx)[0];
+        let row_height = Self::row_height(window, cx);
+        let color = cx.theme().colors().text_muted;
+        let marker = div()
+            .relative()
+            .h_full()
+            .w(DefiniteLength::Fraction(graph_fraction))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .child(
+                div()
+                    .absolute()
+                    .left(LEFT_PADDING + LANE_WIDTH / 2.0 - COMMIT_CIRCLE_RADIUS)
+                    .top(row_height / 2.0 - COMMIT_CIRCLE_RADIUS)
+                    .size(COMMIT_CIRCLE_RADIUS * 2.0)
+                    .rounded_full()
+                    .border_1()
+                    .border_color(color),
+            );
+        h_flex()
+            .id("git-graph-working-tree-row")
+            .when(self.working_tree_selected, |row| {
+                row.bg(cx.theme().colors().element_selected)
+            })
+            .w_full()
+            .h(row_height)
+            .flex_shrink_0()
+            .cursor_pointer()
+            .hover(|row| row.bg(cx.theme().colors().element_hover))
+            .when(graph_visible, |row| row.child(marker))
+            .child(
+                Label::new(format!(
+                    "Uncommitted Changes ({changed_files} {})",
+                    if changed_files == 1 { "file" } else { "files" }
+                ))
+                .color(Color::Muted),
+            )
+            .on_click(cx.listener(|this, _, window, cx| this.open_working_tree(window, cx)))
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    if !this.git_store.read(cx).is_local() {
+                        return;
+                    }
+                    let Some(repository) = this.get_repository(cx) else {
+                        return;
+                    };
+                    let workspace = this.workspace.clone();
+                    let menu = ContextMenu::build(window, cx, move |menu, _, _| {
+                        crate::graph_actions::stash_actions(menu, repository, workspace)
+                    });
+                    this.set_context_menu(menu, event.position, None, window, cx);
+                    cx.stop_propagation();
+                }),
+            )
     }
 
     fn render_table_rows(
@@ -1825,6 +2565,13 @@ impl GitGraph {
                         .clone()
                 });
 
+                let stash = repository
+                    .read(cx)
+                    .cached_stash()
+                    .entries
+                    .iter()
+                    .find(|entry| entry.oid == commit.data.sha)
+                    .cloned();
                 let short_sha = commit.data.sha.display_short();
                 let mut formatted_time = String::new();
                 let subject: SharedString;
@@ -1901,6 +2648,14 @@ impl GitGraph {
                             h_flex()
                                 .gap_2()
                                 .overflow_hidden()
+                                .when_some(stash, |row, stash| {
+                                    row.child(
+                                        Chip::new(format!("stash@{{{}}}", stash.index))
+                                            .label_size(LabelSize::Small)
+                                            .bg_color(accent_color.opacity(0.25))
+                                            .border_color(accent_color.opacity(0.5)),
+                                    )
+                                })
                                 .children((!commit.data.ref_names.is_empty()).then(|| {
                                     h_flex().gap_1().children(commit.data.ref_names.iter().map(
                                         |name| {
@@ -2132,6 +2887,7 @@ impl GitGraph {
             return;
         }
 
+        self.working_tree_selected = false;
         self.selected_entry_idx = Some(idx);
         self.selected_commit_diff = None;
         self.selected_commit_diff_stats = None;
@@ -2429,6 +3185,7 @@ impl GitGraph {
         let context_menu = commit_context_menu(
             CommitContextMenuData {
                 sha: commit.data.sha,
+                first_parent: commit.data.parents.first().copied(),
                 tag_names: commit
                     .data
                     .tag_names()
@@ -3500,6 +4257,30 @@ impl GitGraph {
             focus_handle.focus(window, cx);
         }
 
+        if event.modifiers().secondary()
+            && let Some(base) = self
+                .selected_entry_idx
+                .and_then(|index| self.graph_data.commits.get(index))
+                .map(|entry| entry.data.sha)
+            && let Some(head) = self
+                .graph_data
+                .commits
+                .get(entry_idx)
+                .map(|entry| entry.data.sha)
+            && base != head
+            && let Some(repository) = self.get_repository(cx)
+        {
+            CommitView::open_comparison(
+                base,
+                Some(head),
+                repository,
+                self.workspace.clone(),
+                None,
+                window,
+                cx,
+            );
+            return;
+        }
         self.select_entry(entry_idx, scroll_strategy, cx);
 
         if event.click_count() >= 2 {
@@ -3718,7 +4499,11 @@ impl Render for GitGraph {
                 .and_then(|data| data.error.clone())
         });
 
-        let content = if commit_count == 0 {
+        let working_tree_changes = self.working_tree_changed_file_count(cx);
+        let content = if commit_count == 0
+            && working_tree_changes == 0
+            && !self.working_tree_selected
+        {
             let message = if let Some(error) = &error {
                 format!("Error loading: {}", error)
             } else if is_loading {
@@ -3843,6 +4628,9 @@ impl Render for GitGraph {
                                     cx,
                                 )),
                         )
+                        .when(working_tree_changes > 0, |this| {
+                            this.child(self.render_working_tree_row(window, cx))
+                        })
                         .child({
                             let row_height = Self::row_height(window, cx);
                             let selected_entry_idx = self.selected_entry_idx;
@@ -4030,10 +4818,18 @@ impl Render for GitGraph {
                         state.commit_ratio();
                     });
                 }))
-                .when(self.selected_entry_idx.is_some(), |this| {
-                    this.child(self.render_commit_view_resize_handle(window, cx))
-                        .child(self.render_commit_detail_panel(window, cx))
-                })
+                .when(
+                    self.selected_entry_idx.is_some() || self.working_tree_selected,
+                    |this| {
+                        this.child(self.render_commit_view_resize_handle(window, cx))
+                            .child(if self.working_tree_selected {
+                                self.render_working_tree_detail_panel(cx)
+                            } else {
+                                self.render_commit_detail_panel(window, cx)
+                                    .into_any_element()
+                            })
+                    },
+                )
         };
 
         div()
@@ -4044,6 +4840,15 @@ impl Render for GitGraph {
             .on_action(cx.listener(|this, _: &OpenCommitView, window, cx| {
                 this.open_selected_commit_view(window, cx);
             }))
+            .on_action(cx.listener(Self::scroll_to_head))
+            .on_action(cx.listener(|this, _: &Refresh, _, cx| {
+                if let Some(repository) = this.get_repository(cx) {
+                    repository.update(cx, |repository, cx| repository.refresh_graph(cx));
+                }
+                this.set_log_source(this.log_source.clone(), cx);
+            }))
+            .on_action(cx.listener(|this, _: &NextStash, _, cx| this.select_stash(false, cx)))
+            .on_action(cx.listener(|this, _: &PreviousStash, _, cx| this.select_stash(true, cx)))
             .on_action(cx.listener(Self::copy_selected_commit_sha))
             .on_action(cx.listener(Self::copy_selected_commit_tag))
             .on_action(cx.listener(Self::cancel))
@@ -4078,6 +4883,10 @@ impl Render for GitGraph {
             .child(
                 v_flex()
                     .size_full()
+                    .when(
+                        !matches!(self.log_source, LogSource::Path(_)),
+                        |container| container.child(self.render_repository_toolbar(cx)),
+                    )
                     .child(self.render_search_bar(cx))
                     .child(div().flex_1().child(content)),
             )
@@ -4424,6 +5233,7 @@ mod persistence {
     pub const LOG_SOURCE_BRANCH: i32 = 1;
     pub const LOG_SOURCE_SHA: i32 = 2;
     pub const LOG_SOURCE_PATH: i32 = 3;
+    pub const LOG_SOURCE_BRANCHES: i32 = 4;
 
     pub const LOG_ORDER_DATE: i32 = 0;
     pub const LOG_ORDER_TOPO: i32 = 1;
@@ -4434,6 +5244,7 @@ mod persistence {
         match log_source {
             LogSource::All => LOG_SOURCE_ALL,
             LogSource::Branch(_) => LOG_SOURCE_BRANCH,
+            LogSource::Branches(_) => LOG_SOURCE_BRANCHES,
             LogSource::Sha(_) => LOG_SOURCE_SHA,
             LogSource::Path(_) => LOG_SOURCE_PATH,
         }
@@ -4443,6 +5254,10 @@ mod persistence {
         match log_source {
             LogSource::All => None,
             LogSource::Branch(branch) => Some(branch.to_string()),
+            LogSource::Branches(branches) => Some(
+                serde_json::json!(branches.iter().map(ToString::to_string).collect::<Vec<_>>())
+                    .to_string(),
+            ),
             LogSource::Sha(oid) => Some(oid.to_string()),
             LogSource::Path(path) => Some(path.as_unix_str().to_string()),
         }
@@ -4460,6 +5275,13 @@ mod persistence {
     pub fn deserialize_log_source(state: &SerializedGitGraphState) -> LogSource {
         match state.log_source_type {
             Some(LOG_SOURCE_ALL) => LogSource::All,
+            Some(LOG_SOURCE_BRANCHES) => state
+                .log_source_value
+                .as_deref()
+                .and_then(|value| serde_json::from_str::<Vec<String>>(value).ok())
+                .filter(|branches| !branches.is_empty())
+                .map(|branches| LogSource::Branches(branches.into_iter().map(Into::into).collect()))
+                .unwrap_or_default(),
             Some(LOG_SOURCE_BRANCH) => state
                 .log_source_value
                 .as_ref()
@@ -6726,6 +7548,152 @@ mod tests {
             cx.read_from_clipboard().and_then(|item| item.text()),
             Some("v1.0.0".to_string())
         );
+    }
+
+    #[gpui::test]
+    async fn test_working_tree_row_tracks_status_without_creating_commits(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(editor::init);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({".git": {}, "tracked.txt": "content", "new.txt": "new", "image.png": "image fixture"}),
+        )
+        .await;
+        fs.set_status_for_repo(Path::new("/project/.git"), &[]);
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace.downgrade(),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        graph.read_with(cx, |graph, cx| {
+            assert_eq!(graph.working_tree_changed_file_count(cx), 0)
+        });
+        fs.set_status_for_repo(
+            Path::new("/project/.git"),
+            &[
+                ("tracked.txt", StatusCode::Modified.worktree()),
+                ("new.txt", FileStatus::Untracked),
+            ],
+        );
+        cx.run_until_parked();
+        graph.update(cx, |graph, cx| {
+            assert_eq!(graph.working_tree_changed_file_count(cx), 2);
+            assert!(graph.graph_data.commits.is_empty());
+            assert!(graph.selected_entry_idx.is_none());
+            graph.log_source = LogSource::Path(RepoPath::new("tracked.txt").unwrap());
+            assert_eq!(graph.working_tree_changed_file_count(cx), 0);
+            graph.log_source = LogSource::All;
+        });
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.add_item_to_active_pane(Box::new(graph.clone()), None, true, window, cx);
+        });
+        graph.update_in(cx, |graph, window, cx| graph.open_working_tree(window, cx));
+        cx.run_until_parked();
+        workspace.update(cx, |workspace, cx| {
+            assert!(workspace.active_item_as::<GitGraph>(cx).is_some());
+            assert_eq!(workspace.items_of_type::<GitGraph>(cx).count(), 1);
+        });
+        graph.read_with(cx, |graph, _| assert!(graph.working_tree_selected));
+        fs.set_status_for_repo(
+            Path::new("/project/.git"),
+            &[("image.png", FileStatus::Untracked)],
+        );
+        cx.run_until_parked();
+        graph.read_with(cx, |graph, cx| {
+            assert!(graph.working_tree_selected);
+            assert_eq!(graph.working_tree_changed_file_count(cx), 1);
+        });
+        fs.set_status_for_repo(Path::new("/project/.git"), &[]);
+        cx.run_until_parked();
+        graph.read_with(cx, |graph, cx| {
+            assert_eq!(graph.working_tree_changed_file_count(cx), 0)
+        });
+    }
+
+    #[gpui::test]
+    async fn test_branch_filter_picker_and_cancellation(cx: &mut TestAppContext) {
+        init_test(cx);
+        cx.update(editor::init);
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(
+            Path::new("/project"),
+            json!({".git": {}, "file.txt": "content"}),
+        )
+        .await;
+        let commit_sha = Oid::from_bytes(&[1; 20]).unwrap();
+        fs.set_graph_commits(
+            Path::new("/project/.git"),
+            vec![Arc::new(InitialGraphCommitData {
+                sha: commit_sha,
+                parents: smallvec![],
+                ref_names: vec!["HEAD -> main".into()],
+            })],
+        );
+        let project = Project::test(fs, [Path::new("/project")], cx).await;
+        cx.run_until_parked();
+        let repository =
+            project.read_with(cx, |project, cx| project.active_repository(cx).unwrap());
+        let (multi_workspace, cx) = cx.add_window_view(|window, cx| {
+            workspace::MultiWorkspace::test_new(project.clone(), window, cx)
+        });
+        let workspace = multi_workspace.read_with(&*cx, |multi, _| multi.workspace().clone());
+        let graph = cx.new_window_entity(|window, cx| {
+            GitGraph::new(
+                repository.read(cx).id,
+                project.read(cx).git_store().clone(),
+                workspace.downgrade(),
+                None,
+                window,
+                cx,
+            )
+        });
+        cx.run_until_parked();
+        graph.update_in(cx, |graph, window, cx| {
+            graph.selected_entry_idx = Some(0);
+            graph.pending_select_sha = Some(commit_sha);
+            graph.selected_commit_diff_stats = Some((1, 1));
+            graph.select_branch_filter(window, cx);
+        });
+        cx.run_until_parked();
+        cx.dispatch_action(menu::Cancel);
+        cx.run_until_parked();
+        graph.read_with(cx, |graph, _| {
+            assert_eq!(graph.log_source, LogSource::All);
+            assert_eq!(graph.selected_entry_idx, Some(0));
+        });
+
+        graph.update_in(cx, |graph, window, cx| {
+            graph.select_branch_filter(window, cx)
+        });
+        cx.run_until_parked();
+        let filter = workspace.update(cx, |workspace, cx| {
+            workspace.active_modal::<GraphBranchFilter>(cx).unwrap()
+        });
+        filter.update(cx, |filter, cx| {
+            filter.apply_source(LogSource::Branch("HEAD".into()), cx);
+        });
+        cx.run_until_parked();
+        graph.read_with(cx, |graph, _| {
+            assert_eq!(graph.log_source, LogSource::Branch("HEAD".into()));
+            assert_eq!(graph.selected_entry_idx, None);
+            assert_eq!(graph.pending_select_sha, None);
+            assert_eq!(graph.selected_commit_diff_stats, None);
+        });
     }
 
     #[gpui::test]

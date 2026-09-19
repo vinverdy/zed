@@ -1720,8 +1720,22 @@
   {
     "context": "GitGraph",
     "bindings": {
+      "cmd-f": "git_graph::FocusSearch",
+      "cmd-h": "git_graph::ScrollToHead",
+      "cmd-r": "git_graph::Refresh",
+      "cmd-s": "git_graph::NextStash",
+      "cmd-shift-s": "git_graph::PreviousStash",
       "tab": "git_graph::FocusNextTabStop",
       "shift-tab": "git_graph::FocusPreviousTabStop",
+    },
+  },
+  {
+    "context": "GitGraphInput > Editor",
+    "bindings": {
+      "tab": "menu::SelectNext",
+      "shift-tab": "menu::SelectPrevious",
+      "enter": "menu::Confirm",
+      "escape": "menu::Cancel",
     },
   },
   {

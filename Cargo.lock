@@ -7192,6 +7192,7 @@ dependencies = [
  "fuzzy_nucleo",
  "git",
  "git_ui_core",
+ "globset",
  "gpui",
  "indoc",
  "itertools 0.14.0",

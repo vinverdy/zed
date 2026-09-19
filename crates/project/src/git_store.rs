@@ -7099,6 +7099,93 @@ impl Repository {
         )
     }
 
+    pub fn graph_operation(
+        &mut self,
+        request: git::repository::GraphOperationRequest,
+        askpass: AskPassDelegate,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<RemoteCommandOutput>> {
+        let receiver = self.send_job(
+            "graph_operation",
+            Some("Git Graph operation".into()),
+            move |repository, _| async move {
+                match repository {
+                    RepositoryState::Local(LocalRepositoryState {
+                        backend,
+                        environment,
+                        ..
+                    }) => backend.graph_operation(request, askpass, environment).await,
+                    RepositoryState::Remote(_) => {
+                        bail!("Graph operations currently support local repositories only")
+                    }
+                }
+            },
+        );
+        let scan_updates = self
+            .git_store()
+            .and_then(|store| match &store.read(cx).state {
+                GitStoreState::Local { downstream, .. } => Some(
+                    downstream
+                        .as_ref()
+                        .map(|downstream| downstream.updates_tx.clone()),
+                ),
+                _ => None,
+            });
+        if let Some(updates) = scan_updates {
+            self.schedule_scan(updates, cx);
+        }
+        receiver
+    }
+
+    pub fn rebase_commits(
+        &mut self,
+        upstream: git::Oid,
+    ) -> oneshot::Receiver<Result<Vec<git::repository::RebaseStep>>> {
+        self.send_job("rebase_commits", None, move |repository, _| async move {
+            match repository {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => {
+                    backend.rebase_commits(upstream).await
+                }
+                RepositoryState::Remote(_) => {
+                    bail!("Interactive rebase currently supports local repositories only")
+                }
+            }
+        })
+    }
+
+    pub fn rebase(
+        &mut self,
+        action: git::repository::RebaseAction,
+        cx: &mut Context<Self>,
+    ) -> oneshot::Receiver<Result<String>> {
+        let receiver = self.send_job("rebase", None, move |repository, _| async move {
+            match repository {
+                RepositoryState::Local(LocalRepositoryState {
+                    backend,
+                    environment,
+                    ..
+                }) => backend.rebase(action, environment).await,
+                RepositoryState::Remote(_) => {
+                    bail!("Git Graph rebase currently supports local repositories only")
+                }
+            }
+        });
+        let scan_updates = self
+            .git_store()
+            .and_then(|store| match &store.read(cx).state {
+                GitStoreState::Local { downstream, .. } => Some(
+                    downstream
+                        .as_ref()
+                        .map(|downstream| downstream.updates_tx.clone()),
+                ),
+                _ => None,
+            });
+        if let Some(updates) = scan_updates {
+            self.schedule_scan(updates, cx);
+        }
+        receiver
+    }
+
     pub fn reset(
         &mut self,
         commit: String,
@@ -7177,6 +7264,24 @@ impl Repository {
         })
     }
 
+    pub fn compare_commits(
+        &mut self,
+        base: Oid,
+        head: Option<Oid>,
+    ) -> oneshot::Receiver<Result<CommitDiff>> {
+        self.send_job("compare_commits", None, move |repository, _| async move {
+            match repository {
+                RepositoryState::Local(LocalRepositoryState { backend, .. }) => backend
+                    .compare_commits(base, head)
+                    .await
+                    .map(decode_commit_diff),
+                RepositoryState::Remote(_) => {
+                    bail!("Graph comparisons currently support local repositories only")
+                }
+            }
+        })
+    }
+
     pub fn load_commit_diff(
         &mut self,
         commit: String,
@@ -7241,6 +7346,11 @@ impl Repository {
                 }
             },
         )
+    }
+
+    pub fn refresh_graph(&mut self, cx: &mut Context<Self>) {
+        self.initial_graph_data.clear();
+        cx.notify();
     }
 
     pub fn get_graph_data(
@@ -11079,6 +11189,11 @@ fn log_source_to_proto(log_source: &LogSource) -> proto::GitLogSource {
         source: Some(match log_source {
             LogSource::All => proto::git_log_source::Source::All(proto::GitLogSourceAll {}),
             LogSource::Branch(branch) => proto::git_log_source::Source::Branch(branch.to_string()),
+            LogSource::Branches(branches) => {
+                proto::git_log_source::Source::Branches(proto::GitLogSourceBranches {
+                    branches: branches.iter().map(ToString::to_string).collect(),
+                })
+            }
             LogSource::Sha(sha) => proto::git_log_source::Source::Sha(sha.to_string()),
             LogSource::Path(path) => {
                 proto::git_log_source::Source::Path(path.as_unix_str().to_owned())
@@ -11094,6 +11209,9 @@ fn log_source_from_proto(log_source: proto::GitLogSource) -> Result<LogSource> {
     {
         proto::git_log_source::Source::All(_) => Ok(LogSource::All),
         proto::git_log_source::Source::Branch(branch) => Ok(LogSource::Branch(branch.into())),
+        proto::git_log_source::Source::Branches(branches) => Ok(LogSource::Branches(
+            branches.branches.into_iter().map(Into::into).collect(),
+        )),
         proto::git_log_source::Source::Sha(sha) => Ok(LogSource::Sha(Oid::from_str(&sha)?)),
         proto::git_log_source::Source::Path(path) => {
             Ok(LogSource::Path(RepoPath::from_proto(&path)?))

@@ -74,6 +74,12 @@ pub fn init(cx: &mut App) {
 }
 
 pub struct CommitView {
+    comparison_title: Option<SharedString>,
+    review_enabled: bool,
+    review_key: String,
+    review_paths: Vec<RepoPath>,
+    reviewed_paths: HashSet<String>,
+    _review_load_task: Option<Task<()>>,
     commit: CommitDetails,
     editor: Entity<SplittableEditor>,
     message: Entity<Markdown>,
@@ -201,6 +207,93 @@ impl CommitView {
         )
     }
 
+    pub(crate) fn open_comparison(
+        base: git::Oid,
+        head: Option<git::Oid>,
+        repository: Entity<Repository>,
+        workspace: WeakEntity<Workspace>,
+        file_filter: Option<RepoPath>,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        let comparison =
+            repository.update(cx, |repository, _| repository.compare_commits(base, head));
+        let title: SharedString = format!(
+            "{} ↔ {}",
+            base.display_short(),
+            head.map(|head| head.display_short())
+                .unwrap_or_else(|| "Working Tree".into())
+        )
+        .into();
+        window
+            .spawn(cx, async move |cx| {
+                let result = comparison.await;
+                workspace
+                    .update_in(cx, |workspace, window, cx| {
+                        let mut diff = match result {
+                            Ok(Ok(diff)) => diff,
+                            Ok(Err(error)) => {
+                                crate::graph_actions::show_message(
+                                    workspace,
+                                    &format!("{error:#}"),
+                                    cx,
+                                );
+                                return;
+                            }
+                            Err(error) => {
+                                crate::graph_actions::show_message(
+                                    workspace,
+                                    &error.to_string(),
+                                    cx,
+                                );
+                                return;
+                            }
+                        };
+                        if let Some(path) = &file_filter {
+                            diff.files.retain(|file| &file.path == path);
+                        }
+                        let details = CommitDetails {
+                            sha: head.unwrap_or(base).to_string().into(),
+                            message: title.clone(),
+                            commit_timestamp: 0,
+                            author_email: "".into(),
+                            author_name: "".into(),
+                        };
+                        let project = workspace.project().clone();
+                        let workspace_entity = cx.entity();
+                        let workspace_weak = cx.weak_entity();
+                        let view = cx.new(|cx| {
+                            let mut view = Self::new(
+                                details,
+                                diff,
+                                repository,
+                                project,
+                                workspace_entity,
+                                workspace_weak,
+                                None,
+                                file_filter,
+                                window,
+                                cx,
+                            );
+                            view.review_key = format!(
+                                "git-graph-review:{}:{}:{}",
+                                view.repository.read(cx).work_directory_abs_path.display(),
+                                base,
+                                head.map(|head| head.to_string())
+                                    .unwrap_or_else(|| "worktree".into())
+                            );
+                            view.review_enabled = head.is_some();
+                            view.comparison_title = Some(title);
+                            view.load_review_state(cx);
+                            view
+                        });
+                        workspace.add_item_to_active_pane(Box::new(view), None, true, window, cx);
+                    })
+                    .log_err();
+            })
+            .detach();
+    }
+
     fn open_with_options(
         commit_sha: String,
         repo: WeakEntity<Repository>,
@@ -300,6 +393,16 @@ impl CommitView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let review_paths = commit_diff
+            .files
+            .iter()
+            .map(|file| file.path.clone())
+            .collect();
+        let review_key = format!(
+            "git-graph-review:{}:{}",
+            repository.read(cx).work_directory_abs_path.display(),
+            commit.sha
+        );
         let language_registry = project.read(cx).languages().clone();
         let is_shallow_boundary = commit_diff.is_shallow_boundary;
         let multibuffer = cx.new(|cx| {
@@ -513,7 +616,7 @@ impl CommitView {
             })
         });
 
-        Self {
+        let mut this = Self {
             commit,
             editor,
             message,
@@ -528,7 +631,145 @@ impl CommitView {
             is_shallow_boundary,
             file_filter,
             _load_diff_task: load_diff_task,
+            comparison_title: None,
+            review_enabled: true,
+            review_key,
+            review_paths,
+            reviewed_paths: HashSet::default(),
+            _review_load_task: None,
+        };
+        this.load_review_state(cx);
+        this
+    }
+
+    fn load_review_state(&mut self, cx: &mut Context<Self>) {
+        self._review_load_task = None;
+        if !self.review_enabled {
+            return;
         }
+        let key = self.review_key.clone();
+        let database = db::kvp::KeyValueStore::global(cx);
+        self._review_load_task = Some(cx.spawn(async move |this, cx| {
+            let state = cx
+                .background_spawn(async move { database.read_kvp(&key) })
+                .await
+                .log_err()
+                .flatten();
+            let Some(state) =
+                state.and_then(|state| serde_json::from_str::<serde_json::Value>(&state).log_err())
+            else {
+                return;
+            };
+            let updated = state
+                .get("updated")
+                .and_then(serde_json::Value::as_i64)
+                .unwrap_or(0);
+            if time::OffsetDateTime::now_utc().unix_timestamp() - updated > 90 * 24 * 60 * 60 {
+                return;
+            }
+            this.update(cx, |this, cx| {
+                if let Some(paths) = state.get("paths").and_then(serde_json::Value::as_array) {
+                    this.reviewed_paths = paths
+                        .iter()
+                        .filter_map(|path| path.as_str().map(ToString::to_string))
+                        .collect();
+                }
+                cx.notify();
+            })
+            .log_err();
+        }));
+    }
+
+    fn save_review_state(&mut self, cx: &mut Context<Self>) {
+        self._review_load_task = None;
+        let key = self.review_key.clone();
+        let database = db::kvp::KeyValueStore::global(cx);
+        let state = serde_json::json!({ "updated": time::OffsetDateTime::now_utc().unix_timestamp(), "paths": self.reviewed_paths.iter().collect::<Vec<_>>() }).to_string();
+        cx.spawn(async move |_, _| {
+            database.write_kvp(key, state).await.log_err();
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn render_review_controls(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let weak = cx.weak_entity();
+        let paths = self.review_paths.clone();
+        let reviewed = self.reviewed_paths.clone();
+        let reviewed_count = paths
+            .iter()
+            .filter(|path| reviewed.contains(path.as_unix_str()))
+            .count();
+        h_flex()
+            .px_2()
+            .py_1()
+            .gap_2()
+            .child(
+                ui::PopoverMenu::new("commit-file-review")
+                    .trigger(Button::new(
+                        "commit-file-review-trigger",
+                        format!("Reviewed {}/{}", reviewed_count, paths.len()),
+                    ))
+                    .menu(move |window, cx| {
+                        let weak = weak.clone();
+                        let paths = paths.clone();
+                        let reviewed = reviewed.clone();
+                        Some(ContextMenu::build(window, cx, move |mut menu, _, _| {
+                            for path in paths {
+                                let path = path.as_unix_str().to_string();
+                                let label = format!(
+                                    "{} {path}",
+                                    if reviewed.contains(&path) {
+                                        "✓"
+                                    } else {
+                                        "○"
+                                    }
+                                );
+                                let weak = weak.clone();
+                                menu = menu.entry(label, None, move |_, cx| {
+                                    weak.update(cx, |this, cx| {
+                                        if !this.reviewed_paths.remove(&path) {
+                                            this.reviewed_paths.insert(path.clone());
+                                        }
+                                        this.save_review_state(cx);
+                                    })
+                                    .log_err();
+                                });
+                            }
+                            menu
+                        }))
+                    }),
+            )
+            .child(
+                Button::new("mark-active-file-reviewed", "Mark Current File Reviewed").on_click(
+                    cx.listener(|this, _, _, cx| {
+                        let path = this
+                            .editor
+                            .read(cx)
+                            .rhs_editor()
+                            .read(cx)
+                            .active_buffer(cx)
+                            .and_then(|buffer| {
+                                buffer
+                                    .read(cx)
+                                    .file()
+                                    .map(|file| file.path().as_unix_str().to_string())
+                            });
+                        if let Some(path) = path {
+                            this.reviewed_paths.insert(path);
+                            this.save_review_state(cx);
+                        }
+                    }),
+                ),
+            )
+            .child(
+                Button::new("clear-file-review", "Clear Review").on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.reviewed_paths.clear();
+                        this.save_review_state(cx);
+                    },
+                )),
+            )
     }
 
     fn render_shallow_boundary_notice(&self, cx: &App) -> impl IntoElement {
@@ -1189,6 +1430,9 @@ impl Item for CommitView {
     }
 
     fn tab_content_text(&self, _detail: usize, _cx: &App) -> SharedString {
+        if let Some(title) = &self.comparison_title {
+            return title.clone();
+        }
         let short_sha = self.commit.sha.get(0..7).unwrap_or(&*self.commit.sha);
         let subject = truncate_and_trailoff(self.commit.message.split('\n').next().unwrap(), 20);
         format!("{short_sha} — {subject}").into()
@@ -1375,6 +1619,12 @@ impl Item for CommitView {
                 is_shallow_boundary: self.is_shallow_boundary,
                 file_filter: self.file_filter.clone(),
                 _load_diff_task: Task::ready(Ok(())),
+                comparison_title: self.comparison_title.clone(),
+                review_enabled: self.review_enabled,
+                review_key: self.review_key.clone(),
+                review_paths: self.review_paths.clone(),
+                reviewed_paths: self.reviewed_paths.clone(),
+                _review_load_task: None,
             }
         })))
     }
@@ -1389,7 +1639,17 @@ impl Render for CommitView {
             .on_action(cx.listener(Self::open_file_at_head_action))
             .size_full()
             .bg(cx.theme().colors().editor_background)
-            .child(self.render_header(window, cx))
+            .when(self.review_enabled, |view| {
+                view.child(self.render_review_controls(cx))
+            })
+            .child(if let Some(title) = &self.comparison_title {
+                h_flex()
+                    .p_2()
+                    .child(Label::new(title.clone()))
+                    .into_any_element()
+            } else {
+                self.render_header(window, cx).into_any_element()
+            })
             .when(
                 !self.editor.read(cx).rhs_editor().read(cx).is_empty(cx),
                 |this| this.child(div().flex_grow(1.).child(self.editor.clone())),

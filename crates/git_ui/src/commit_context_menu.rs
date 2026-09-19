@@ -24,6 +24,7 @@ const CUSTOM_GIT_COMMANDS_DOCS_SLUG: &str = "tasks#custom-git-commands";
 
 pub(crate) struct CommitContextMenuData {
     pub(crate) sha: Oid,
+    pub(crate) first_parent: Option<Oid>,
     pub(crate) tag_names: Vec<SharedString>,
 }
 
@@ -55,7 +56,25 @@ pub(crate) fn commit_context_menu(
         None => format!("Commit {sha_short}"),
     };
 
-    ContextMenu::build(window, cx, move |context_menu, _, _| {
+    let can_mutate = source == CommitContextMenuSource::GitGraph
+        && repository
+            .as_ref()
+            .and_then(|repository| repository.upgrade())
+            .is_some_and(|repository| {
+                repository
+                    .read(cx)
+                    .git_store()
+                    .is_some_and(|store| store.read(cx).is_local())
+            });
+    let can_rebase = can_mutate
+        && repository
+            .as_ref()
+            .and_then(|repository| repository.upgrade())
+            .is_some_and(|repository| {
+                repository.read(cx).branch.is_some() && repository.read(cx).head_commit.is_some()
+            });
+
+    ContextMenu::build(window, cx, move |context_menu, _, cx| {
         context_menu
             .context(focus_handle)
             .header(header)
@@ -75,6 +94,131 @@ pub(crate) fn commit_context_menu(
                         window,
                         cx,
                     );
+                }
+            })
+            .when(can_rebase, |menu| {
+                menu.entry("Rebase Current Branch Here…", None, {
+                    let repository = repository.clone();
+                    let workspace = workspace.clone();
+                    move |window, cx| {
+                        let Some(repository) = repository
+                            .as_ref()
+                            .and_then(|repository| repository.upgrade())
+                        else {
+                            return;
+                        };
+                        let Some(expected_head) = repository
+                            .read(cx)
+                            .head_commit
+                            .as_ref()
+                            .and_then(|commit| commit.sha.parse().ok())
+                        else {
+                            return;
+                        };
+                        let Some(branch) = repository.read(cx).branch.as_ref() else {
+                            return;
+                        };
+                        let expected_branch = branch.ref_name.clone();
+                        crate::rebase::run(
+                            repository,
+                            workspace.clone(),
+                            git::repository::RebaseAction::Onto {
+                                upstream: sha,
+                                expected_head,
+                                expected_branch,
+                            },
+                            window,
+                            cx,
+                        );
+                    }
+                })
+            })
+            .when(can_rebase, |menu| {
+                menu.entry("Interactive Rebase Here…", None, {
+                    let repository = repository.clone();
+                    let workspace = workspace.clone();
+                    move |window, cx| {
+                        if let Some(repository) = repository
+                            .as_ref()
+                            .and_then(|repository| repository.upgrade())
+                        {
+                            crate::rebase::open_interactive(
+                                repository,
+                                workspace.clone(),
+                                sha,
+                                None,
+                                window,
+                                cx,
+                            );
+                        }
+                    }
+                })
+            })
+            .when(can_rebase, |menu| {
+                menu.when_some(commit.first_parent, |menu, parent| {
+                    let repository = repository.clone();
+                    let workspace = workspace.clone();
+                    menu.entry("Drop Commit…", None, move |window, cx| {
+                        if let Some(repository) = repository
+                            .as_ref()
+                            .and_then(|repository| repository.upgrade())
+                        {
+                            crate::rebase::open_interactive(
+                                repository,
+                                workspace.clone(),
+                                parent,
+                                Some(sha),
+                                window,
+                                cx,
+                            );
+                        }
+                    })
+                })
+            })
+            .when(can_mutate, |menu| {
+                if let Some(repository) = repository
+                    .as_ref()
+                    .and_then(|repository| repository.upgrade())
+                {
+                    let menu = crate::graph_actions::ref_actions(
+                        menu.separator(),
+                        ref_name.as_deref(),
+                        &commit.tag_names,
+                        sha,
+                        repository.clone(),
+                        workspace.clone(),
+                        cx,
+                    );
+                    let merge_message = ref_name.as_deref().and_then(|reference| {
+                        let reference = reference.strip_prefix("HEAD -> ").unwrap_or(reference);
+                        repository
+                            .read(cx)
+                            .branch_list
+                            .iter()
+                            .find(|branch| {
+                                branch.name() == reference || branch.ref_name == reference
+                            })
+                            .map(|branch| {
+                                format!(
+                                    "Merge {} '{}'",
+                                    if branch.is_remote() {
+                                        "remote-tracking branch"
+                                    } else {
+                                        "branch"
+                                    },
+                                    branch.name()
+                                )
+                            })
+                    });
+                    crate::graph_actions::commit_actions(
+                        menu,
+                        sha,
+                        merge_message,
+                        repository,
+                        workspace.clone(),
+                    )
+                } else {
+                    menu
                 }
             })
             .entry(
