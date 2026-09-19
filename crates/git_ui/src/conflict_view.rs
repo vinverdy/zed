@@ -17,7 +17,6 @@ use project::{
 use settings::Settings;
 use std::{ops::Range, sync::Arc};
 use ui::{ButtonLike, Divider, Tooltip, prelude::*};
-use util::debug_panic;
 use workspace::{HideStatusItem, StatusItemView, Workspace, item::ItemHandle};
 use zed_actions::agent::{
     ConflictContent, ResolveConflictedFilesWithAgent, ResolveConflictsWithAgent,
@@ -166,77 +165,43 @@ pub(crate) fn buffers_removed(
 fn conflicts_updated(
     editor: &mut Editor,
     conflict_set: Entity<ConflictSet>,
-    event: &ConflictSetUpdate,
+    _event: &ConflictSetUpdate,
     cx: &mut Context<Editor>,
 ) {
     let buffer_id = conflict_set.read(cx).snapshot.buffer_id;
     let conflict_set = conflict_set.read(cx).snapshot();
     let multibuffer = editor.buffer().read(cx);
     let snapshot = multibuffer.snapshot(cx);
-    let old_range = {
-        let Some(conflict_addon) = editor.addon_mut::<ConflictAddon>() else {
-            return;
-        };
-        let Some(buffer_conflicts) = conflict_addon.buffers.get(&buffer_id) else {
-            return;
-        };
-        match buffer_conflicts.block_ids.get(event.old_range.clone()) {
-            Some(_) => Some(event.old_range.clone()),
-            None => {
-                debug_panic!(
-                    "conflicts updated event old range is invalid for buffer conflicts view (block_ids len is {:?}, old_range is {:?})",
-                    buffer_conflicts.block_ids.len(),
-                    event.old_range,
-                );
-                if event.old_range.start <= event.old_range.end {
-                    Some(
-                        event.old_range.start.min(buffer_conflicts.block_ids.len())
-                            ..event.old_range.end.min(buffer_conflicts.block_ids.len()),
-                    )
-                } else {
-                    None
-                }
-            }
-        }
-    };
-
-    // Remove obsolete highlights and blocks
+    // Events may be queued while the conflict snapshot advances, and an excerpt
+    // may show only some conflicts. Event indices cannot index rendered blocks.
     let Some(conflict_addon) = editor.addon_mut::<ConflictAddon>() else {
         return;
     };
-    if let Some((buffer_conflicts, old_range)) = conflict_addon
-        .buffers
-        .get_mut(&buffer_id)
-        .zip(old_range.clone())
-    {
-        let old_conflicts = buffer_conflicts.block_ids[old_range].to_owned();
-        let mut removed_highlighted_ranges = Vec::new();
-        let mut removed_block_ids = HashSet::default();
-        for (conflict_range, block_id) in old_conflicts {
-            let Some(range) = snapshot.buffer_anchor_range_to_anchor_range(conflict_range) else {
-                continue;
-            };
-            removed_highlighted_ranges.push(range.clone());
-            removed_block_ids.insert(block_id);
+    let Some(buffer_conflicts) = conflict_addon.buffers.get_mut(&buffer_id) else {
+        return;
+    };
+    let old_conflicts = std::mem::take(&mut buffer_conflicts.block_ids);
+    let mut removed_highlighted_ranges = Vec::new();
+    let mut removed_block_ids = HashSet::default();
+    for (conflict_range, block_id) in old_conflicts {
+        removed_block_ids.insert(block_id);
+        if let Some(range) = snapshot.buffer_anchor_range_to_anchor_range(conflict_range) {
+            removed_highlighted_ranges.push(range);
         }
-
-        editor.remove_gutter_highlights::<ConflictsOuter>(removed_highlighted_ranges.clone(), cx);
-
-        editor.remove_highlighted_rows::<ConflictsOuter>(removed_highlighted_ranges.clone(), cx);
-        editor.remove_highlighted_rows::<ConflictsOurs>(removed_highlighted_ranges.clone(), cx);
-        editor
-            .remove_highlighted_rows::<ConflictsOursMarker>(removed_highlighted_ranges.clone(), cx);
-        editor.remove_highlighted_rows::<ConflictsTheirs>(removed_highlighted_ranges.clone(), cx);
-        editor.remove_highlighted_rows::<ConflictsTheirsMarker>(
-            removed_highlighted_ranges.clone(),
-            cx,
-        );
-        editor.remove_blocks(removed_block_ids, None, cx);
     }
+
+    editor.remove_gutter_highlights::<ConflictsOuter>(removed_highlighted_ranges.clone(), cx);
+
+    editor.remove_highlighted_rows::<ConflictsOuter>(removed_highlighted_ranges.clone(), cx);
+    editor.remove_highlighted_rows::<ConflictsOurs>(removed_highlighted_ranges.clone(), cx);
+    editor.remove_highlighted_rows::<ConflictsOursMarker>(removed_highlighted_ranges.clone(), cx);
+    editor.remove_highlighted_rows::<ConflictsTheirs>(removed_highlighted_ranges.clone(), cx);
+    editor.remove_highlighted_rows::<ConflictsTheirsMarker>(removed_highlighted_ranges.clone(), cx);
+    editor.remove_blocks(removed_block_ids, None, cx);
 
     // Add new highlights and blocks
     let editor_handle = cx.weak_entity();
-    let new_conflicts = &conflict_set.conflicts[event.new_range.clone()];
+    let new_conflicts = &conflict_set.conflicts;
     let mut converted_ranges = snapshot
         .ordered_buffer_anchor_ranges_to_anchor_ranges(new_conflicts.iter().flat_map(|conflict| {
             [
@@ -248,7 +213,8 @@ fn conflicts_updated(
         }))
         .into_iter();
     let mut blocks = Vec::new();
-    for conflict in new_conflicts {
+    let mut rendered_ranges = Vec::new();
+    for conflict in new_conflicts.iter() {
         let block_anchor = converted_ranges.next().flatten().map(|range| range.start);
         let outer = converted_ranges.next().flatten();
         let ours = converted_ranges.next().flatten();
@@ -258,6 +224,7 @@ fn conflicts_updated(
         }
 
         if let Some(anchor) = block_anchor {
+            rendered_ranges.push(conflict.range.clone());
             let editor_handle = editor_handle.clone();
             blocks.push(BlockProperties {
                 placement: BlockPlacement::Above(anchor),
@@ -276,16 +243,8 @@ fn conflicts_updated(
     let Some(conflict_addon) = editor.addon_mut::<ConflictAddon>() else {
         return;
     };
-    if let Some((buffer_conflicts, old_range)) =
-        conflict_addon.buffers.get_mut(&buffer_id).zip(old_range)
-    {
-        buffer_conflicts.block_ids.splice(
-            old_range,
-            new_conflicts
-                .iter()
-                .map(|conflict| conflict.range.clone())
-                .zip(new_block_ids),
-        );
+    if let Some(buffer_conflicts) = conflict_addon.buffers.get_mut(&buffer_id) {
+        buffer_conflicts.block_ids = rendered_ranges.into_iter().zip(new_block_ids).collect();
     }
 }
 
@@ -704,5 +663,79 @@ impl StatusItemView for MergeConflictIndicator {
                 .get_or_insert_default()
                 .show_merge_conflict_indicator = Some(false);
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::TestAppContext;
+    use settings::SettingsStore;
+
+    #[gpui::test]
+    fn conflict_updates_reconcile_current_snapshot(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            let settings = SettingsStore::test(cx);
+            cx.set_global(settings);
+            theme_settings::init(theme::LoadThemes::JustBase, cx);
+            editor::init(cx);
+        });
+        let buffer = cx.new(|cx| Buffer::local("ours\ntheirs\n", cx));
+        let buffer_id = buffer.read_with(cx, |buffer, _| buffer.remote_id());
+        let conflict = buffer.read_with(cx, |buffer, _| ConflictRegion {
+            ours_branch_name: "HEAD".into(),
+            theirs_branch_name: "incoming".into(),
+            range: buffer.anchor_before(0)..buffer.anchor_after(12),
+            ours: buffer.anchor_before(0)..buffer.anchor_after(5),
+            theirs: buffer.anchor_before(5)..buffer.anchor_after(12),
+            base: None,
+        });
+        let conflict_set = cx.new(|cx| ConflictSet::new(buffer_id, true, cx));
+        let (editor, cx) = cx.add_window_view(|window, cx| {
+            let mut editor = Editor::for_buffer(buffer.clone(), None, window, cx);
+            editor.register_addon(ConflictAddon {
+                buffers: HashMap::default(),
+            });
+            buffer_ranges_updated(&mut editor, conflict_set.clone(), cx);
+            editor
+        });
+        // Reproduce a removal event after the view has already caught up.
+        conflict_set.update(cx, |_, cx| {
+            cx.emit(ConflictSetUpdate {
+                buffer_range: None,
+                old_range: 0..1,
+                new_range: 0..0,
+            })
+        });
+        cx.run_until_parked();
+        // A queued event can refer to indices from an older snapshot, too.
+        conflict_set.update(cx, |set, cx| {
+            set.snapshot.conflicts = vec![conflict].into();
+            cx.emit(ConflictSetUpdate {
+                buffer_range: None,
+                old_range: 0..0,
+                new_range: 1..2,
+            });
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            assert_eq!(
+                editor.addon::<ConflictAddon>().unwrap().buffers[&buffer_id]
+                    .block_ids
+                    .len(),
+                1
+            );
+        });
+        conflict_set.update(cx, |set, cx| {
+            set.set_has_conflict(false, cx);
+        });
+        cx.run_until_parked();
+        editor.read_with(cx, |editor, _| {
+            assert!(
+                editor.addon::<ConflictAddon>().unwrap().buffers[&buffer_id]
+                    .block_ids
+                    .is_empty()
+            );
+        });
     }
 }
