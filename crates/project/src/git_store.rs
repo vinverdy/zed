@@ -226,6 +226,8 @@ pub struct CommitFile {
     pub path: RepoPath,
     pub old_text: Option<String>,
     pub new_text: Option<String>,
+    pub old_image: Option<Vec<u8>>,
+    pub new_image: Option<Vec<u8>>,
     pub is_binary: bool,
 }
 
@@ -252,10 +254,16 @@ fn decode_commit_diff(diff: git::repository::CommitDiff) -> CommitDiff {
             } = file;
 
             if is_binary {
+                let is_image = path.extension().is_some_and(|extension| {
+                    matches!(extension.to_ascii_lowercase().as_str(),
+                        "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp" | "tif" | "tiff" | "ico")
+                });
                 return CommitFile {
                     path,
-                    old_text: old_content.map(|_| String::new()),
-                    new_text: new_content.map(|_| String::new()),
+                    old_text: old_content.as_ref().map(|_| String::new()),
+                    new_text: new_content.as_ref().map(|_| String::new()),
+                    old_image: old_content.filter(|_| is_image),
+                    new_image: new_content.filter(|_| is_image),
                     is_binary,
                 };
             }
@@ -284,6 +292,8 @@ fn decode_commit_diff(diff: git::repository::CommitDiff) -> CommitDiff {
                 path,
                 old_text,
                 new_text,
+                old_image: None,
+                new_image: None,
                 is_binary,
             }
         })
@@ -4557,6 +4567,8 @@ impl GitStore {
                     path: file.path.as_unix_str().to_owned(),
                     old_text: file.old_text,
                     new_text: file.new_text,
+                    old_image: file.old_image,
+                    new_image: file.new_image,
                     is_binary: file.is_binary,
                 })
                 .collect(),
@@ -7314,6 +7326,8 @@ impl Repository {
                                     path: RepoPath::from_proto(&file.path)?,
                                     old_text: file.old_text,
                                     new_text: file.new_text,
+                                    old_image: file.old_image,
+                                    new_image: file.new_image,
                                     is_binary: file.is_binary,
                                 })
                             })
@@ -11478,6 +11492,7 @@ impl Repository {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     use crate::Project;
     use fs::{FakeFs, Fs};
     use git::repository::{RepoPath, repo_path};
@@ -11514,6 +11529,36 @@ mod tests {
             },
         );
         (delegate, prompt_receiver)
+    }
+
+    #[test]
+    fn image_diff_preserves_binary_versions_and_missing_sides() {
+        let before = vec![137, 80, 78, 71, 0, 255];
+        let after = vec![137, 80, 78, 71, 0, 254];
+        for (old_content, new_content, expected_status) in [
+            (
+                Some(before.clone()),
+                Some(after.clone()),
+                CommitFileStatus::Modified,
+            ),
+            (None, Some(after.clone()), CommitFileStatus::Added),
+            (Some(before.clone()), None, CommitFileStatus::Deleted),
+        ] {
+            let diff = decode_commit_diff(git::repository::CommitDiff {
+                files: vec![git::repository::CommitFile {
+                    path: RepoPath::new("banner.png").expect("valid path"),
+                    old_content: old_content.clone(),
+                    new_content: new_content.clone(),
+                    is_binary: true,
+                }],
+                is_shallow_boundary: false,
+            });
+            let file = &diff.files[0];
+            assert_eq!(file.old_image, old_content);
+            assert_eq!(file.new_image, new_content);
+            assert_eq!(file.status(), expected_status);
+            assert!(file.is_binary);
+        }
     }
 
     #[gpui::test]

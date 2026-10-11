@@ -8643,6 +8643,8 @@ mod tests {
                     path: RepoPath::new("file.txt").expect("repository path should be valid"),
                     old_text: Some("content".into()),
                     new_text: Some("updated content".into()),
+                    old_image: None,
+                    new_image: None,
                     is_binary: false,
                 }],
                 is_shallow_boundary: false,

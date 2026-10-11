@@ -15,8 +15,8 @@ use git::{
 use gpui::{
     AnyElement, App, AppContext as _, AsyncWindowContext, ClipboardItem, Context, Entity,
     EventEmitter, FocusHandle, Focusable, InteractiveElement, IntoElement, ParentElement,
-    PromptLevel, Render, ScrollHandle, StatefulInteractiveElement as _, Styled, Task, WeakEntity,
-    Window, actions,
+    PromptLevel, Render, ScrollHandle, StatefulInteractiveElement as _, Styled, StyledImage as _,
+    Task, WeakEntity, Window, actions,
 };
 use language::{
     Buffer, Capability, DiskState, File, LanguageRegistry, LineEnding, OffsetRangeExt as _,
@@ -73,7 +73,65 @@ pub fn init(cx: &mut App) {
     .detach();
 }
 
+#[derive(Clone)]
+struct ImageComparison {
+    path: RepoPath,
+    before: Option<Arc<gpui::Image>>,
+    after: Option<Arc<gpui::Image>>,
+}
+
+impl ImageComparison {
+    fn render(&self) -> impl IntoElement + use<> {
+        v_flex()
+            .p_2()
+            .gap_2()
+            .child(Label::new(self.path.as_unix_str().to_owned()))
+            .child(h_flex().gap_2().children([
+                Self::render_side("Before", &self.before, "Image added"),
+                Self::render_side("After", &self.after, "Image deleted"),
+            ]))
+    }
+
+    fn render_side(
+        label: &'static str,
+        image: &Option<Arc<gpui::Image>>,
+        absent: &'static str,
+    ) -> impl IntoElement + use<> {
+        v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_2()
+            .child(Label::new(label).color(Color::Muted))
+            .child(match image {
+                Some(image) => gpui::img(image.clone())
+                    .w_full()
+                    .h(px(260.))
+                    .with_fallback(|| Label::new("Unable to decode image").into_any_element())
+                    .into_any_element(),
+                None => div()
+                    .h(px(260.))
+                    .child(Label::new(absent).color(Color::Muted))
+                    .into_any_element(),
+            })
+    }
+}
+
+fn image_format(path: &RepoPath) -> Option<gpui::ImageFormat> {
+    use gpui::ImageFormat;
+    match path.extension()?.to_ascii_lowercase().as_str() {
+        "png" => Some(ImageFormat::Png),
+        "jpg" | "jpeg" => Some(ImageFormat::Jpeg),
+        "gif" => Some(ImageFormat::Gif),
+        "webp" => Some(ImageFormat::Webp),
+        "bmp" => Some(ImageFormat::Bmp),
+        "tif" | "tiff" => Some(ImageFormat::Tiff),
+        "ico" => Some(ImageFormat::Ico),
+        _ => None,
+    }
+}
+
 pub struct CommitView {
+    image_comparisons: Vec<ImageComparison>,
     comparison_title: Option<SharedString>,
     review_enabled: bool,
     review_key: String,
@@ -449,6 +507,25 @@ impl CommitView {
             let mut file_statuses: HashMap<language::BufferId, FileStatus> = HashMap::default();
 
             for file in commit_diff.files {
+                if let Some(format) = image_format(&file.path)
+                    && (file.old_image.is_some() || file.new_image.is_some())
+                {
+                    let comparison = ImageComparison {
+                        path: file.path,
+                        before: file
+                            .old_image
+                            .map(|bytes| Arc::new(gpui::Image::from_bytes(format, bytes))),
+                        after: file
+                            .new_image
+                            .map(|bytes| Arc::new(gpui::Image::from_bytes(format, bytes))),
+                    };
+                    this.update(cx, |this, cx| {
+                        this.image_comparisons.push(comparison);
+                        cx.notify();
+                    })?;
+                    continue;
+                }
+
                 let is_created = file.old_text.is_none();
                 let is_deleted = file.new_text.is_none();
                 let raw_new_text = file.new_text.unwrap_or_default();
@@ -617,6 +694,7 @@ impl CommitView {
         });
 
         let mut this = Self {
+            image_comparisons: Vec::new(),
             commit,
             editor,
             message,
@@ -1605,6 +1683,7 @@ impl Item for CommitView {
                 )
             });
             Self {
+                image_comparisons: self.image_comparisons.clone(),
                 editor,
                 message,
                 message_expanded: self.message_expanded,
@@ -1649,6 +1728,16 @@ impl Render for CommitView {
                     .into_any_element()
             } else {
                 self.render_header(window, cx).into_any_element()
+            })
+            .when(!self.image_comparisons.is_empty(), |view| {
+                view.child(
+                    v_flex()
+                        .id("image-comparisons")
+                        .overflow_y_scroll()
+                        .min_h(px(160.))
+                        .max_h(px(600.))
+                        .children(self.image_comparisons.iter().map(ImageComparison::render)),
+                )
             })
             .when(
                 !self.editor.read(cx).rhs_editor().read(cx).is_empty(cx),

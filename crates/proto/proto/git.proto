@@ -311,6 +311,8 @@ message CommitFile {
   optional string old_text = 2;
   optional string new_text = 3;
   bool is_binary = 4;
+  optional bytes old_image = 5;
+  optional bytes new_image = 6;
 }
 
 message GitReset {
