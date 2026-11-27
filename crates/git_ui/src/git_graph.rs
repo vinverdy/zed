@@ -1142,6 +1142,22 @@ impl GraphData {
         })
     }
 
+    fn working_tree_anchor(&self, head: Oid) -> Option<(usize, f32, f32)> {
+        let (index, commit) = self
+            .commits
+            .iter()
+            .enumerate()
+            .find(|(_, commit)| commit.data.sha == head)?;
+        // Use an empty lane when HEAD is below other branches so the working
+        // tree connector cannot appear to descend from an unrelated commit.
+        let lane = if index == 0 {
+            commit.lane as f32
+        } else {
+            self.max_lanes as f32
+        };
+        Some((index, lane, commit.lane as f32))
+    }
+
     fn add_commits(&mut self, commits: &[Arc<InitialGraphCommitData>]) {
         self.commits.reserve(commits.len());
         self.lines.reserve(commits.len() / 2);
@@ -1515,6 +1531,24 @@ fn paint_dashed_connector(
         );
         window.paint_quad(gpui::fill(dash_bounds, color));
         x = segment_end + px(GAP);
+    }
+}
+
+fn paint_vertical_dashed_connector(
+    x: Pixels,
+    from_y: Pixels,
+    to_y: Pixels,
+    color: Hsla,
+    window: &mut Window,
+) {
+    let mut y = from_y;
+    while y < to_y {
+        let end = (y + px(4.)).min(to_y);
+        window.paint_quad(gpui::fill(
+            Bounds::new(point(x - px(0.5), y), gpui::size(px(1.), end - y)),
+            color,
+        ));
+        y = end + px(3.);
     }
 }
 
@@ -2021,7 +2055,7 @@ impl GitGraph {
     }
 
     fn graph_canvas_content_width(&self) -> Pixels {
-        (LANE_WIDTH * self.graph_data.max_lanes.max(6) as f32) + LEFT_PADDING * 2.0
+        (LANE_WIDTH * (self.graph_data.max_lanes + 1).max(6) as f32) + LEFT_PADDING * 2.0
     }
 
     fn is_path_history(&self) -> bool {
@@ -2683,22 +2717,57 @@ impl GitGraph {
             .into_any_element()
     }
 
+    fn working_tree_graph_anchor(&self, cx: &App) -> Option<(usize, f32, f32)> {
+        if self.working_tree_changed_file_count(cx) == 0 {
+            return None;
+        }
+        let repository = self.get_repository(cx)?;
+        let head = repository
+            .read(cx)
+            .head_commit
+            .as_ref()?
+            .sha
+            .parse::<Oid>()
+            .ok()?;
+        self.graph_data.working_tree_anchor(head)
+    }
+
     fn render_working_tree_row(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let changed_files = self.working_tree_changed_file_count(cx);
         let graph_visible = self.is_graph_column_visible();
         let [refs_fraction, graph_fraction, ..] = self.preview_column_fractions(window, cx);
         let row_height = Self::row_height(window, cx);
         let color = cx.theme().colors().text_muted;
+        let anchor = self.working_tree_graph_anchor(cx);
+        let marker_x =
+            LEFT_PADDING + anchor.map_or(0., |(_, lane, _)| lane) * LANE_WIDTH + LANE_WIDTH / 2.;
         let marker = div()
             .relative()
             .h_full()
             .w(DefiniteLength::Fraction(graph_fraction))
             .flex_shrink_0()
             .overflow_hidden()
+            .when(anchor.is_some(), |marker| {
+                marker.child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _| {
+                            paint_vertical_dashed_connector(
+                                bounds.origin.x + marker_x,
+                                bounds.origin.y + row_height / 2. + COMMIT_CIRCLE_RADIUS,
+                                bounds.bottom(),
+                                color,
+                                window,
+                            );
+                        },
+                    )
+                    .size_full(),
+                )
+            })
             .child(
                 div()
                     .absolute()
-                    .left(LEFT_PADDING + LANE_WIDTH / 2.0 - COMMIT_CIRCLE_RADIUS)
+                    .left(marker_x - COMMIT_CIRCLE_RADIUS)
                     .top(row_height / 2.0 - COMMIT_CIRCLE_RADIUS)
                     .size(COMMIT_CIRCLE_RADIUS * 2.0)
                     .rounded_full()
@@ -4405,6 +4474,7 @@ impl GitGraph {
         let is_focused = self.focus_handle.is_focused(window);
         let graph_canvas_bounds = self.graph_canvas_bounds.clone();
         let paint_ref_connectors = self.is_refs_column_visible();
+        let working_tree_anchor = self.working_tree_graph_anchor(cx);
 
         gpui::canvas(
             move |_bounds, _window, _cx| {},
@@ -4447,6 +4517,36 @@ impl GitGraph {
                                 hover_bg
                             };
                             window.paint_quad(gpui::fill(row_bounds, bg_color));
+                        }
+                    }
+
+                    if let Some((head_index, lane, head_lane)) = working_tree_anchor {
+                        let head_y = bounds.origin.y + (head_index as f32 + 0.5) * row_height
+                            - scroll_offset_y;
+                        let connector_x = lane_center_x(bounds, lane);
+                        let end_y = if lane == head_lane {
+                            head_y - COMMIT_CIRCLE_RADIUS
+                        } else {
+                            head_y
+                        };
+                        paint_vertical_dashed_connector(
+                            connector_x,
+                            bounds.origin.y,
+                            end_y.min(bounds.bottom()),
+                            theme.colors().text_muted,
+                            window,
+                        );
+                        if lane != head_lane
+                            && head_y >= bounds.origin.y
+                            && head_y <= bounds.bottom()
+                        {
+                            paint_dashed_connector(
+                                lane_center_x(bounds, head_lane) + COMMIT_CIRCLE_RADIUS,
+                                connector_x,
+                                head_y,
+                                theme.colors().text_muted,
+                                window,
+                            );
                         }
                     }
 
@@ -8545,7 +8645,33 @@ mod tests {
             assert_eq!(graph.working_tree_changed_file_count(cx), 2);
             assert!(graph.graph_data.commits.is_empty());
             assert!(graph.selected_entry_idx.is_none());
+            assert!(graph.working_tree_graph_anchor(cx).is_none());
+            let head = Oid::from_bytes(&[1; 20]).unwrap();
+            let other = Oid::from_bytes(&[2; 20]).unwrap();
+            let commit = |sha| {
+                Arc::new(InitialGraphCommitData {
+                    sha,
+                    parents: smallvec![],
+                    ref_names: Vec::new(),
+                })
+            };
+            graph.graph_data.add_commits(&[commit(other), commit(head)]);
+            let (index, lane, head_lane) = graph.graph_data.working_tree_anchor(head).unwrap();
+            assert_eq!(index, 1);
+            assert_eq!(lane, graph.graph_data.max_lanes as f32);
+            assert_eq!(head_lane, graph.graph_data.commits[1].lane as f32);
+            assert_ne!(lane, head_lane);
+            graph.graph_data.clear();
+            graph.graph_data.add_commits(&[commit(other)]);
+            assert!(graph.graph_data.working_tree_anchor(head).is_none());
+            graph.graph_data.clear();
+            graph.graph_data.add_commits(&[commit(head)]);
+            let (index, lane, head_lane) = graph.graph_data.working_tree_anchor(head).unwrap();
+            assert_eq!(index, 0);
+            assert_eq!(lane, head_lane);
             graph.log_source = LogSource::Path(RepoPath::new("tracked.txt").unwrap());
+            assert!(graph.working_tree_graph_anchor(cx).is_none());
+            graph.graph_data.clear();
             assert_eq!(graph.working_tree_changed_file_count(cx), 0);
             graph.log_source = LogSource::All;
         });
