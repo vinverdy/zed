@@ -42,16 +42,23 @@ Target: the workflows of [VS Code Git Graph 1.30](https://github.com/mhutchie/vs
 - The working-tree row was visually verified in the custom app. Clicking it invokes Project Diff; restricted projects require Zed's normal trust confirmation.
 - The updated graph suite passes all 31 tests, including live working-tree status transitions.
 
-## Run the custom build
+## Current base and SSD build
 
-From this checkout, run `./target/debug/zed /path/to/project`, then open **git graph: open** from the command palette. The executable is a development build; the installed Zed app has not been replaced. A signed or notarized DMG has not been produced.
+The custom branch is merged with upstream stable `v1.30.2` (November 27, 2026). The merge preserves the graph mutation/rebase workflows, branch checkboxes, stash indicators, working-tree file list, double-click branch checkout, review marks, image comparisons, and conflict snapshot reconciliation. Upstream's separate Refs column and commit-view options are retained.
 
-Build prerequisites installed for this task: Homebrew rustup and CMake, Rust 1.98.1, and Xcode's Metal Toolchain. To rebuild while limiting disk use, run `CARGO_INCREMENTAL=0 cargo build -p zed`.
+Upgrade validation: `./script/clippy -p git_ui -p project -p git -j 4` passes; all 87 Git backend and 220 Git UI unit tests pass. The UI suite includes a mixed text/image comparison regression covering added, modified, and deleted images.
 
-Tests emit an existing dependency future-compatibility notice and macOS test-linker unwind-size warning.
+The local app bundle is `/Volumes/SSD/zed-build/debug/Zed Git Graph.app`; despite the directory name, its executable is built with the optimized release profile. The Dock points to this bundle. Rebuilding the executable alone does not update the bundle: copy `target/release/zed` into `Contents/MacOS/zed` after validation, keeping a rollback copy of the previous executable.
 
-## Dialog polish
+To keep dependency downloads, build output, and temporary files on the SSD:
 
-Git Graph input dialogs now use raised panels, bordered fields, placeholders, optional-field labels, inline validation, and Tab/Shift-Tab navigation. Create Branch and Add Tag identify the target commit before review. Confirmation dialogs separate the heading from details and name the operation on the final button. Branch filtering and interactive rebase use matching panels and explanatory labels.
+```sh
+CARGO_HOME=/Volumes/SSD/zed-build/cargo-home \
+CARGO_TARGET_DIR=/Volumes/SSD/zed-build \
+CARGO_INCREMENTAL=0 \
+CARGO_NET_GIT_FETCH_WITH_CLI=true \
+TMPDIR=/Volumes/SSD/zed-build/build-tmp \
+cargo build --locked --release -p zed -j 4
+```
 
-Validation: all 158 Git UI tests pass, including required-field and Git-name validation and dialog submission; the repository lint script and development app build pass. Create Branch, validation, confirmation, branch filtering, and interactive rebase were visually reviewed in the preview repository. No Git mutation was applied during that review.
+The source checkout's `target` is also a symlink to `/Volumes/SSD/zed-build`. Rust 1.98.1 and Xcode's Metal Toolchain are required by this build. A signed or notarized DMG has not been produced.
